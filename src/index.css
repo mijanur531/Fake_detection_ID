@@ -751,6 +751,13 @@ code,
   align-items: start;
 }
 
+@media (min-width: 1081px) {
+  .workspace-grid > .surface:first-child {
+    position: sticky;
+    top: 82px;
+  }
+}
+
 .viewer-toolbar {
   display: flex;
   align-items: center;

@@ -9,6 +9,8 @@ class DocumentUploadSerializer(serializers.Serializer):
         default="NATIONAL_ID",
         required=False,
     )
+    ela_quality = serializers.IntegerField(min_value=50, max_value=98, default=90, required=False)
+    mrz_text = serializers.CharField(max_length=500, required=False, allow_blank=True)
 
 
 class VerificationResultSerializer(serializers.ModelSerializer):
@@ -41,3 +43,7 @@ class VerificationResultSerializer(serializers.ModelSerializer):
 class ReviewSerializer(serializers.Serializer):
     review_decision = serializers.ChoiceField(choices=["CONFIRMED_GENUINE", "CONFIRMED_FAKE"])
     review_notes = serializers.CharField(max_length=500, required=False, allow_blank=True)
+
+
+class MRZCheckSerializer(serializers.Serializer):
+    mrz_text = serializers.CharField(max_length=500)

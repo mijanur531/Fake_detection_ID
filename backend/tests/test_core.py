@@ -59,6 +59,25 @@ class TestCoreLogic(unittest.TestCase):
         frg_res, _, _ = analyze_document_bytes(frg_bytes)
         self.assertGreater(frg_res["forgery_score"], gen_res["forgery_score"])
         self.assertEqual(gen_res["verdict"], "GENUINE")
+        self.assertEqual(frg_res["verdict"], "FORGED")
+
+    def test_frontend_asset_safety_and_meta_injection(self):
+        import tempfile
+        from veridoc_api.frontend_views import render_injected_index, resolve_safe_asset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            good = assets / "app.js"
+            good.write_text("console.log('ok');", encoding="utf-8")
+            idx = root / "index.html"
+            idx.write_text("<html><head><title>Test</title></head><body></body></html>", encoding="utf-8")
+
+            self.assertEqual(resolve_safe_asset(root, "assets/app.js"), good.resolve())
+            self.assertIsNone(resolve_safe_asset(root, "../secret.txt"))
+            injected = render_injected_index(idx, "/api/v1")
+            self.assertIn('<meta name="veridoc-api-base" content="/api/v1" />', injected)
 
 
 if __name__ == "__main__":

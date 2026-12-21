@@ -22,14 +22,18 @@ from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from veridoc_api.frontend_views import EXTRA_MIMES, SETUP_HTML, render_injected_index, resolve_safe_asset
 from verification.forensics import analyze_document_bytes
 from verification.mrz_validator import validate_td3_line2
 from verification.rules_data import COMPLIANCE_RULES_PAYLOAD
 
 BASE_DIR = Path(__file__).resolve().parent
+FRONTEND_DIST_DIR = BASE_DIR.parent / "dist"
+FRONTEND_SAMPLES_DIR = BASE_DIR.parent / "public" / "samples"
 DB_PATH = BASE_DIR / "db.sqlite3"
 MEDIA_ROOT = BASE_DIR / "media"
 MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
@@ -408,17 +412,19 @@ async def upload_verification(
     request: Request,
     original_image: UploadFile = File(...),
     document_type: str = Form("NATIONAL_ID"),
+    ela_quality: int = Form(90),
     mrz_text: str = Form(""),
     authorization: Optional[str] = Header(default=None),
 ):
     user = _optional_user(authorization)
     raw = await original_image.read()
+    clamped_q = max(50, min(98, int(ela_quality or 90)))
     try:
-        analysis, clean_bytes, heat_bytes = analyze_document_bytes(raw)
+        analysis, clean_bytes, heat_bytes = analyze_document_bytes(raw, ela_quality=clamped_q)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    ocr_data = {}
+    ocr_data = analysis["ocr_data"]
     if mrz_text.strip():
         last_line = [ln.strip() for ln in mrz_text.strip().splitlines() if ln.strip()][-1]
         ocr_data = validate_td3_line2(last_line)
@@ -484,15 +490,18 @@ def list_history(request: Request, authorization: Optional[str] = Header(default
 
 @app.patch("/api/v1/verify/status/{vid}/review/")
 def review_verification(vid: str, body: ReviewBody, request: Request, authorization: Optional[str] = Header(default=None)):
-    _require_user(authorization)
+    user = _optional_user(authorization)
     with _db() as conn:
+        existing = conn.execute("SELECT * FROM dev_verifications WHERE id = ?", (vid,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Verification record not found.")
+        if existing["user_id"] and (not user or (user["id"] != existing["user_id"] and user["role"] not in ("ADMIN", "AUDITOR"))):
+            raise HTTPException(status_code=403, detail="Authentication required to review this record.")
         conn.execute(
             "UPDATE dev_verifications SET review_decision = ?, review_notes = ? WHERE id = ?",
             (body.review_decision, body.review_notes, vid),
         )
         row = conn.execute("SELECT * FROM dev_verifications WHERE id = ?", (vid,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Verification record not found.")
     return _serialize_verification(row, request)
 
 
@@ -513,3 +522,23 @@ def delete_verification(vid: str):
 def check_mrz(body: MrzBody):
     lines = [ln.strip() for ln in (body.mrz_text or "").splitlines() if ln.strip()]
     return validate_td3_line2(lines[-1] if lines else "")
+
+
+@app.get("/{asset_path:path}", include_in_schema=False)
+def serve_spa_or_asset(asset_path: str = ""):
+    clean = (asset_path or "").lstrip("/")
+    if clean.startswith(("api/", "admin/", "media/")):
+        raise HTTPException(status_code=404, detail="Endpoint not found.")
+
+    if clean:
+        asset = resolve_safe_asset(FRONTEND_DIST_DIR, clean)
+        if not asset and clean.startswith("samples/"):
+            asset = resolve_safe_asset(FRONTEND_SAMPLES_DIR, clean[len("samples/"):])
+        if asset:
+            media_type = EXTRA_MIMES.get(asset.suffix.lower())
+            return FileResponse(str(asset), media_type=media_type)
+
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if index_file.is_file():
+        return HTMLResponse(render_injected_index(index_file, "/api/v1"))
+    return HTMLResponse(SETUP_HTML)

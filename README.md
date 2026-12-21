@@ -40,18 +40,20 @@ npm install
 npm run dev
 ```
 
-### 2. Optional Free Backend (Django 5 + DRF + SimpleJWT + SQLite)
-See [`backend/README.md`](backend/README.md) for the full endpoint table.
+### 2. Run Directly From the Backend (Frontend + Django + DRF + JWT + SQLite on Port 8000)
+Django serves the built React app at `/` and auto-connects it to `/api/v1/` — see [`backend/README.md`](backend/README.md) for the full endpoint table:
 ```bash
+npm install && npm run build   # builds dist/ served directly by backend
 cd backend
 python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env
 python manage.py makemigrations accounts verification
 python manage.py migrate
 python manage.py runserver 8000
 ```
+Then open **`http://127.0.0.1:8000/`**.
 
 Run zero-dependency backend unit tests:
 ```bash

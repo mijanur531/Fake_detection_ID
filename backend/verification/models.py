@@ -17,7 +17,13 @@ class DocumentVerification(models.Model):
         RESCAN_NEEDED = "RESCAN_NEEDED", "Rescan Needed"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="verifications")
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="verifications",
+    )
     document_type = models.CharField(max_length=24, default="NATIONAL_ID")
     original_image = models.ImageField(upload_to="uploads/%Y/%m/%d/", null=True, blank=True)
     ela_heatmap_image = models.ImageField(upload_to="heatmaps/%Y/%m/%d/", null=True, blank=True)

@@ -2,9 +2,13 @@
 
 Free, zero-config backend designed to run locally or on free Python hosts (Render, PythonAnywhere, Railway) using built-in **SQLite (`db.sqlite3`)**, **SimpleJWT** authentication, and a **pure-Python + Pillow** forensic ELA engine (no paid APIs, no PostgreSQL or Redis required for local/free mode).
 
-## Quick Start
+## Quick Start (Single-Server Frontend + Backend on Port 8000)
 
 ```bash
+# 1. Build the React frontend once (in repo root) so Django serves the UI at /
+npm install && npm run build
+
+# 2. Start Django 5 + DRF + SimpleJWT + SQLite
 cd backend
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
@@ -15,9 +19,11 @@ python manage.py migrate
 python manage.py runserver 8000
 ```
 
+Open **`http://127.0.0.1:8000/`** — Django serves the full React website at `/` and automatically connects the frontend to `/api/v1/`.
+
 ### Alternative: Zero-Install FastAPI + SQLite Dev Runner (Used in Offline Sandboxes)
 
-If `pip install` cannot reach PyPI, you can run the exact same `/api/v1/` endpoints and SQLite schema using the included `dev_server.py`:
+If `pip install` cannot reach PyPI, you can run the exact same `/api/v1/` endpoints, SPA frontend hosting, and SQLite schema using the included `dev_server.py`:
 
 ```bash
 uvicorn dev_server:app --host 0.0.0.0 --port 8000
