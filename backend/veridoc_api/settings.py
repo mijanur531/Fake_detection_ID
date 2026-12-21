@@ -12,7 +12,10 @@ SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "dev-insecure-change-me-before-produ
 DEBUG = os.getenv("DJANGO_DEBUG", "True").lower() in ("1", "true", "yes")
 ALLOWED_HOSTS = [h.strip() for h in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
 
+ALLOW_ANON_VERIFY = os.getenv("ALLOW_ANON_VERIFY", "True" if DEBUG else "False").lower() in ("1", "true", "yes")
 EXPOSE_SANDBOX_OTP = os.getenv("EXPOSE_SANDBOX_OTP", "True" if DEBUG else "False").lower() in ("1", "true", "yes")
+FRONTEND_DIST_DIR = BASE_DIR.parent / "dist"
+FRONTEND_SAMPLES_DIR = BASE_DIR.parent / "public" / "samples"
 
 INSTALLED_APPS = [
     "django.contrib.admin",

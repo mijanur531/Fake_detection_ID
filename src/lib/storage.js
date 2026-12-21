@@ -36,8 +36,8 @@ export function addHistoryRecord(result) {
     qualityMetrics: result.qualityMetrics,
     forensicStats: result.forensicStats || null,
     ocrData: result.ocrData || null,
-    reviewDecision: null,
-    reviewNotes: "",
+    reviewDecision: result.reviewDecision || null,
+    reviewNotes: result.reviewNotes || "",
     createdAt: result.createdAt || new Date().toISOString(),
   };
   const next = [entry, ...loadHistory().filter((i) => i.id !== entry.id)];
@@ -48,13 +48,17 @@ export function addHistoryRecord(result) {
 export function loadEngineSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    return raw
-      ? JSON.parse(raw)
-      : {
-          mode: "LOCAL",
-          apiBaseUrl: import.meta.env.VITE_API_BASE_URL || "",
-          accessToken: "",
-        };
+    if (raw) return JSON.parse(raw);
+    const metaApi =
+      typeof document !== "undefined"
+        ? document.querySelector('meta[name="veridoc-api-base"]')?.getAttribute("content")
+        : "";
+    const defaultBase = import.meta.env.VITE_API_BASE_URL || metaApi || "";
+    return {
+      mode: defaultBase ? "API" : "LOCAL",
+      apiBaseUrl: defaultBase,
+      accessToken: "",
+    };
   } catch {
     return { mode: "LOCAL", apiBaseUrl: "", accessToken: "" };
   }
@@ -71,13 +75,14 @@ export function saveEngineSettings(settings) {
 /**
  * Upload to live Django 5 / DRF API and poll status with backoff & 30s timeout.
  */
-export async function runRemoteApiVerification({ file, documentType, apiBaseUrl, accessToken, onStatus }) {
+export async function runRemoteApiVerification({ file, documentType, elaQuality = 90, apiBaseUrl, accessToken, onStatus }) {
   const base = apiBaseUrl.replace(/\/+$/, "");
   const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
 
   const formData = new FormData();
   formData.append("original_image", file);
   formData.append("document_type", documentType);
+  formData.append("ela_quality", String(elaQuality));
 
   onStatus?.("UPLOADING");
   let uploadRes;
@@ -145,10 +150,30 @@ export async function runRemoteApiVerification({ file, documentType, apiBaseUrl,
               }
             : null,
         signalContributions: data.quality_metrics?.signal_contributions || null,
+        reviewDecision: data.review_decision || null,
+        reviewNotes: data.review_notes || "",
         ocrData: data.ocr_data || null,
         createdAt: data.created_at || new Date().toISOString(),
       };
     }
   }
   throw new Error("Remote verification timed out after 30 seconds.");
+}
+
+export async function submitRemoteReview({ id, reviewDecision, reviewNotes = "", apiBaseUrl, accessToken }) {
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  const headers = {
+    "Content-Type": "application/json",
+    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+  };
+  const res = await fetch(`${base}/verify/status/${id}/review/`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify({ review_decision: reviewDecision, review_notes: reviewNotes }),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.detail || `Failed to save manual review (${res.status}).`);
+  }
+  return res.json();
 }
