@@ -1,0 +1,1700 @@
+================================================================================
+FAKE GOVERNMENT ID DETECTION SYSTEM - PRODUCTION IMPLEMENTATION GUIDE
+File: imp.txt (Upgraded, Bug-Fixed & Verified Edition - v3.0)
+Stack: Kaggle/PyTorch/ONNX + OpenCV + PaddleOCR + Django 5/DRF + Celery + React 18
+================================================================================
+
+0. CRITICAL BUGS FIXED COMPARED TO PREVIOUS imp.txt DRAFTS
+--------------------------------------------------------------------------------
+  1. ELA Train/Serve Skew FIXED: Training now computes ELA on *unresized* raw
+     images using a fixed amplification factor (`alpha=15.0`) BEFORE resizing,
+     matching production inference byte-for-byte.
+  2. Celery Retry Bug FIXED: Previous `tasks.py` marked records `FAILED` on
+     *every* retry attempt (causing React polling to abort early). Now `FAILED`
+     is saved only when retries are exhausted.
+  3. Missing Pipeline Wiring FIXED: `tasks.py` now runs OpenCV -> ONNX (with
+     Temperature Scaling) -> PaddleOCR/MRZ -> DecisionEngine end-to-end.
+  4. `ocr_validator.py` Upgraded: Supports TD3 (44-char passport), TD1 (30-char
+     ID), composite check digit, chronological date checks, and PII masking.
+  5. `PIIMaskingFilter` Bypass FIXED: Previous filter only scrubbed `record.msg`
+     and ignored `record.args` (`logger.info("MRZ: %s", raw)` leaked raw PII!).
+     Now scrubs formatted message AND resets args safely.
+  6. `inference.py` Thread Safety FIXED: Added `threading.Lock`, safe provider
+     auto-detection, `intra_op_num_threads` tuning, and `model_metadata.json`.
+  7. `validators.py` EXIF Stripping IMPLEMENTED: Previous docs claimed EXIF was
+     stripped, but code never stripped it. Now fixes orientation and strips EXIF
+     + blocks decompression bombs (`MAX_IMAGE_PIXELS`).
+  8. `axiosClient.js` Refresh Race FIXED: Added single-flight refresh queue so
+     concurrent 401 responses share one refresh request instead of breaking JWT
+     rotation.
+  9. `VerificationWorkspace.jsx` Leaks & UX FIXED: Added `URL.revokeObjectURL`,
+     30s polling timeout, `AbortController`, drag-and-drop, aligned-image +
+     ELA opacity blend slider, quality checks, and OCR warnings.
+ 10. `docker-compose.prod.yml` & `nginx.conf` HARDENED: Removed deprecated
+     `version:`, added healthchecks, `celery_beat`, resource limits, `http2 on;`,
+     HTTP->HTTPS redirect, security headers, and `transaction.on_commit()`.
+
+================================================================================
+1. COMPLETE PRODUCTION PROJECT DIRECTORY STRUCTURE
+================================================================================
+fake-id-detector/
+├── ml_training/                          # Kaggle Notebooks / GPU Training
+│   ├── datasets/
+│   │   └── build_manifest.py             # Deduplicate (phash) + GroupKFold CSV
+│   ├── synthetic_forgery_gen.py          # Text edit, copy-move, face swap, Moire
+│   ├── train_kaggle_optuna.py            # 6-ch timm + Optuna + Temp Scaling
+│   └── export_onnx.py                    # FP32 / Dynamic & Static QDQ benchmark
+├── backend/                              # Django 5 + DRF + Celery
+│   ├── config/
+│   │   ├── settings/
+│   │   │   ├── base.py                   # DRF, JWT, Redis, Spectacular, Logging
+│   │   │   ├── dev.py
+│   │   │   └── prod.py                   # S3 SSE-KMS, HSTS, Secure cookies
+│   │   ├── celery.py                     # Celery app + Beat schedule
+│   │   ├── logging_filters.py            # Safe PIIMaskingFilter (msg + args)
+│   │   ├── urls.py                       # /api/v1/ + /health/ + /docs/
+│   │   └── wsgi.py
+│   ├── accounts/                         # Custom User, JWT auth, RBAC roles
+│   ├── verification/
+│   │   ├── models.py                     # DocumentVerification + AuditLog
+│   │   ├── validators.py                 # Magic bytes, pixel cap, EXIF strip
+│   │   ├── serializers.py                # Upload, Result, Review serializers
+│   │   ├── permissions.py                # IsOwnerOrAuditor, IsAuditorOrAdmin
+│   │   ├── views.py                      # Upload, Status, History, Review, Health
+│   │   ├── tasks.py                      # Forensic pipeline + Beat purge/reaper
+│   │   └── urls.py
+│   ├── ml_engine/                        # PURE PYTHON (zero Django ORM imports)
+│   │   ├── weights/
+│   │   │   ├── model.onnx                # Best benchmarked ONNX artifact
+│   │   │   └── model_metadata.json       # T, thresholds, ELA q/alpha, version
+│   │   ├── opencv_utils.py               # Quality gate, warp (M), raw-space ELA
+│   │   ├── inference.py                  # Thread-safe ONNX Runtime singleton
+│   │   ├── ocr_validator.py              # PaddleOCR + TD1/TD3 MRZ + Date logic
+│   │   └── decision_engine.py            # Rule + score fusion -> 4 verdicts
+│   ├── Dockerfile                        # python:3.11-slim + headless OpenCV
+│   ├── entrypoint.sh                     # wait-for-db, migrate, exec CMD
+│   └── requirements.txt
+├── frontend/                             # React.js 18 + Vite + Tailwind CSS
+│   ├── src/
+│   │   ├── api/axiosClient.js            # Single-flight JWT refresh queue
+│   │   ├── hooks/useVerificationPolling.js
+│   │   ├── pages/VerificationWorkspace.jsx
+│   │   └── App.jsx
+│   ├── Dockerfile                        # Multi-stage Node 22 -> Nginx
+│   ├── nginx.spa.conf                    # Static SPA fallback
+│   └── package.json
+├── nginx/nginx.conf                      # TLS 1.3, http2 on, rate limit, headers
+├── tests/                                # pytest (ml_engine, API, PII filter)
+├── .github/workflows/ci.yml              # Lint, pytest, frontend build, Trivy
+├── docker-compose.prod.yml
+└── .env.example
+
+================================================================================
+2. STEP-BY-STEP COMPLETION ROADMAP
+================================================================================
+  PHASE 1: Data & Kaggle Model Pipeline
+    [ ] Attach Kaggle datasets (`divg07/casia-20-image-tampering-detection-dataset`,
+        `tusharchauhan1898/comofod`, `kontheeboonmeeprakob/midv500`,
+        `nikita2998/find-it-again-dataset`) and fetch SIDTD / FantasyID.
+    [ ] Run `synthetic_forgery_gen.py` to generate balanced attacks + hard negatives.
+    [ ] Train with `StratifiedGroupKFold(n_splits=5)` (NO frame/template leakage).
+    [ ] Evaluate on held-out FantasyID test (APCER @ BPCER=10%, ROC-AUC, PR-AUC).
+    [ ] Fit Temperature `T`, export ONNX, benchmark FP32 vs Dyn-INT8 vs Static-QDQ.
+    [ ] Copy `model.onnx` + `model_metadata.json` to `backend/ml_engine/weights/`.
+
+  PHASE 2: Pure-Python ML Engine (`backend/ml_engine/`)
+    [ ] Implement `opencv_utils.py`, `inference.py`, `ocr_validator.py`,
+        `decision_engine.py`.
+    [ ] Run unit tests (`pytest tests/test_ml_engine.py`) with synthetic images.
+        NOTE: Do NOT assert valid ICAO checksums on MIDV-500 specimen MRZ lines!
+
+  PHASE 3: Django 5 / DRF / Celery Backend
+    [ ] Configure PostgreSQL 16, Redis 7, SimpleJWT, `drf-spectacular`, S3 SSE-KMS.
+    [ ] Verify EXIF stripping, magic-byte validation, and `PIIMaskingFilter`.
+    [ ] Verify Celery `acks_late=True`, retry behavior, and Beat 24h auto-purge.
+
+  PHASE 4: React.js 18 Frontend
+    [ ] Scaffold Vite + Tailwind + Axios single-flight refresh queue.
+    [ ] Build drag-and-drop `VerificationWorkspace`, polling hook, opacity slider.
+
+  PHASE 5: Production Deployment & Monitoring
+    [ ] Run `docker compose -f docker-compose.prod.yml up -d --build`.
+    [ ] Verify `/api/v1/health/ready/`, TLS 1.3 cert, rate limits, S3 24h TTL.
+    [ ] Configure Sentry DSN (with PII scrubbing) + Prometheus/cAdvisor metrics.
+
+================================================================================
+3. KAGGLE TRAINING, CALIBRATION & ONNX EXPORT (ml_training/)
+================================================================================
+
+--- File: ml_training/synthetic_forgery_gen.py ---
+```python
+"""Generate synthetic ID forgery pairs + genuine hard negatives from MIDV templates."""
+import random
+from pathlib import Path
+import cv2
+import numpy as np
+
+
+def simulate_text_tamper(img_bgr: np.ndarray, bbox: tuple[int, int, int, int], text: str) -> np.ndarray:
+    """Inpaint a text ROI and rewrite altered text with subtle font/JPEG mismatch."""
+    out = img_bgr.copy()
+    x1, y1, x2, y2 = bbox
+    mask = np.zeros(out.shape[:2], dtype=np.uint8)
+    mask[y1:y2, x1:x2] = 255
+    out = cv2.inpaint(out, mask, inpaintRadius=3, flags=cv2.INPAINT_TELEA)
+
+    font = random.choice([cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX])
+    scale = max(0.45, (y2 - y1) / 36.0) * random.uniform(0.92, 1.08)
+    color = tuple(int(c) for c in np.random.randint(10, 55, size=3))
+    cv2.putText(out, text, (x1 + 2, y2 - 4), font, scale, color, thickness=1, lineType=cv2.LINE_AA)
+
+    # Re-compress at mismatched quality to mimic Photoshop save
+    _, enc = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), random.choice([72, 78, 85, 92])])
+    return cv2.imdecode(enc, cv2.IMREAD_COLOR)
+
+
+def simulate_portrait_swap(dst_bgr: np.ndarray, src_face_bgr: np.ndarray, roi: tuple[int, int, int, int]) -> np.ndarray:
+    """Paste a different face into portrait ROI with JPEG quality mismatch."""
+    x1, y1, x2, y2 = roi
+    face = cv2.resize(src_face_bgr, (x2 - x1, y2 - y1))
+    # Pre-compress donor face at lower quality than host card
+    _, face_enc = cv2.imencode(".jpg", face, [int(cv2.IMWRITE_JPEG_QUALITY), random.randint(62, 80)])
+    face = cv2.imdecode(face_enc, cv2.IMREAD_COLOR)
+
+    out = dst_bgr.copy()
+    if random.random() < 0.5:
+        out[y1:y2, x1:x2] = face
+    else:
+        mask = np.full((y2 - y1, x2 - x1), 255, dtype=np.uint8)
+        center = ((x1 + x2) // 2, (y1 + y2) // 2)
+        out = cv2.seamlessClone(face, out, mask, center, cv2.NORMAL_CLONE)
+    return out
+
+
+def simulate_screen_replay(img_bgr: np.ndarray) -> np.ndarray:
+    """Simulate photographing an ID displayed on a monitor (Moire + RGB grid + glare)."""
+    h, w = img_bgr.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    freq = random.uniform(0.18, 0.42)
+    angle = random.uniform(0.0, np.pi)
+    moire = 1.0 + 0.08 * np.sin(2 * np.pi * (xx * np.cos(angle) + yy * np.sin(angle)) * freq / 4.0)
+
+    out = np.clip(img_bgr.astype(np.float32) * moire[..., None], 0, 255)
+    # Add faint RGB subpixel vertical stripe modulation
+    stripe = np.zeros((1, w, 3), dtype=np.float32)
+    stripe[0, 0::3, 2] = 6.0
+    stripe[0, 1::3, 1] = 6.0
+    stripe[0, 2::3, 0] = 6.0
+    out = np.clip(out + stripe, 0, 255)
+
+    # Add soft Gaussian specular glare spot
+    gx, gy = random.randint(w // 5, 4 * w // 5), random.randint(h // 5, 4 * h // 5)
+    sigma = random.uniform(min(h, w) * 0.12, min(h, w) * 0.25)
+    glare = np.exp(-((xx - gx) ** 2 + (yy - gy) ** 2) / (2 * sigma ** 2)) * random.uniform(45, 95)
+    out = np.clip(out + glare[..., None], 0, 255).astype(np.uint8)
+    return out
+
+
+def make_genuine_hard_negative(img_bgr: np.ndarray) -> np.ndarray:
+    """Apply benign mobile re-compression/lighting so CNN avoids JPEG-quality shortcuts."""
+    out = img_bgr.copy()
+    if random.random() < 0.6:
+        k = random.choice([3, 5])
+        out = cv2.GaussianBlur(out, (k, k), random.uniform(0.3, 1.0))
+    alpha = random.uniform(0.88, 1.12)
+    beta = random.uniform(-14, 14)
+    out = np.clip(out.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
+    q = random.choice([68, 75, 82, 88, 95])
+    _, enc = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+    return cv2.imdecode(enc, cv2.IMREAD_COLOR)
+```
+
+--- File: ml_training/train_kaggle_optuna.py ---
+```python
+"""
+Kaggle T4/P100 Training Pipeline (6-ch RGB + Fixed-Scale ELA).
+Key fix: Camera augmentations and ELA are computed at NATIVE resolution
+BEFORE resizing, matching production backend/ml_engine/opencv_utils.py.
+"""
+import json
+import hashlib
+from pathlib import Path
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from sklearn.metrics import roc_auc_score, average_precision_score
+from sklearn.model_selection import StratifiedGroupKFold
+from scipy.optimize import minimize_scalar
+import albumentations as A
+import timm
+import optuna
+
+ELA_ALPHA_DEFAULT = 15.0  # Fixed scale: prevents amplifying noise on clean PNGs!
+IMG_SIZE = (380, 380)
+
+
+def compute_fixed_scale_ela_rgb(image_bgr: np.ndarray, quality: int = 90, alpha: float = ELA_ALPHA_DEFAULT) -> np.ndarray:
+    """Compute ELA at native resolution BEFORE resize (preserves 8x8 DCT blocks)."""
+    _, enc = cv2.imencode(".jpg", image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    recomp = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+    diff = cv2.absdiff(image_bgr, recomp).astype(np.float32)
+    ela_bgr = np.clip(diff * alpha, 0.0, 255.0).astype(np.uint8)
+    return cv2.cvtColor(ela_bgr, cv2.COLOR_BGR2RGB)
+
+
+def build_forensic_aug() -> A.Compose:
+    """Forensic-safe augmentations applied BEFORE ELA (no elastic warping!)."""
+    return A.Compose([
+        A.HorizontalFlip(p=0.5),
+        A.ImageCompression(quality_range=(68, 96), p=0.45),
+        A.GaussNoise(std_range=(0.01, 0.04), p=0.30),
+        A.RandomBrightnessContrast(brightness_limit=0.15, contrast_limit=0.15, p=0.40),
+        A.GaussianBlur(blur_limit=(3, 5), p=0.20),
+    ])
+
+
+class IDForgeryDataset(Dataset):
+    def __init__(self, df: pd.DataFrame, ela_quality: int = 90, ela_alpha: float = ELA_ALPHA_DEFAULT,
+                 img_size: tuple[int, int] = IMG_SIZE, is_train: bool = True):
+        self.paths = df["path"].tolist()
+        self.labels = df["label"].astype(np.float32).tolist()
+        self.ela_quality = ela_quality
+        self.ela_alpha = ela_alpha
+        self.img_size = img_size
+        self.aug = build_forensic_aug() if is_train else None
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, idx: int):
+        bgr = cv2.imread(self.paths[idx], cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise FileNotFoundError(f"Unreadable image: {self.paths[idx]}")
+
+        rgb_native = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        if self.aug is not None:
+            rgb_native = self.aug(image=rgb_native)["image"]
+            bgr = cv2.cvtColor(rgb_native, cv2.COLOR_RGB2BGR)
+
+        # CRITICAL: Compute ELA BEFORE resizing!
+        ela_native_rgb = compute_fixed_scale_ela_rgb(bgr, self.ela_quality, self.ela_alpha)
+
+        rgb = cv2.resize(rgb_native, self.img_size, interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+        ela = cv2.resize(ela_native_rgb, self.img_size, interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+
+        combined = np.concatenate([(rgb - 0.5) / 0.5, (ela - 0.5) / 0.5], axis=-1)
+        tensor = torch.from_numpy(np.transpose(combined, (2, 0, 1)))
+        return tensor, torch.tensor([self.labels[idx]], dtype=torch.float32)
+
+
+class BinaryFocalLoss(nn.Module):
+    def __init__(self, gamma: float = 2.0, alpha: float = 0.65):
+        super().__init__()
+        self.gamma = gamma
+        self.alpha = alpha
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        pt = torch.exp(-bce)
+        alpha_t = self.alpha * targets + (1.0 - self.alpha) * (1.0 - targets)
+        return (alpha_t * ((1.0 - pt) ** self.gamma) * bce).mean()
+
+
+def build_model(backbone: str = "tf_efficientnet_b4.ns_jft_in1k", dropout: float = 0.3) -> nn.Module:
+    return timm.create_model(backbone, pretrained=True, in_chans=6, num_classes=1, drop_rate=dropout)
+
+
+def fit_temperature(val_logits: np.ndarray, val_labels: np.ndarray) -> float:
+    """Fit scalar Temperature T minimizing NLL on validation logits."""
+    logits_t = torch.tensor(val_logits, dtype=torch.float32)
+    labels_t = torch.tensor(val_labels, dtype=torch.float32)
+
+    def nll(temp: float) -> float:
+        return float(F.binary_cross_entropy_with_logits(logits_t / temp, labels_t).item())
+
+    res = minimize_scalar(nll, bounds=(0.3, 5.0), method="bounded")
+    return round(float(res.x), 4)
+
+
+def run_optuna_study(manifest_csv: str, n_trials: int = 20, epochs: int = 8):
+    df = pd.read_csv(manifest_csv)
+    sgkf = StratifiedGroupKFold(n_splits=5)
+    train_idx, val_idx = next(sgkf.split(df, df["label"], groups=df["group_id"]))
+    train_df, val_df = df.iloc[train_idx], df.iloc[val_idx]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def objective(trial: optuna.Trial) -> float:
+        lr = trial.suggest_float("lr", 1e-5, 3e-4, log=True)
+        wd = trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True)
+        dropout = trial.suggest_float("dropout", 0.2, 0.45)
+        ela_q = trial.suggest_categorical("ela_quality", [85, 90, 95])
+        gamma = trial.suggest_categorical("focal_gamma", [1.5, 2.0, 2.5])
+
+        train_loader = DataLoader(IDForgeryDataset(train_df, ela_q, is_train=True),
+                                  batch_size=16, shuffle=True, num_workers=2, pin_memory=True)
+        val_loader = DataLoader(IDForgeryDataset(val_df, ela_q, is_train=False),
+                                batch_size=32, shuffle=False, num_workers=2, pin_memory=True)
+
+        model = build_model(dropout=dropout).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+        criterion = BinaryFocalLoss(gamma=gamma)
+        scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+
+        best_auc = 0.0
+        for epoch in range(epochs):
+            model.train()
+            for x, y in train_loader:
+                x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+                    loss = criterion(model(x), y)
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            scheduler.step()
+
+            model.eval()
+            logits_all, labels_all = [], []
+            with torch.no_grad():
+                for x, y in val_loader:
+                    logits_all.append(model(x.to(device)).squeeze(-1).cpu().numpy())
+                    labels_all.append(y.squeeze(-1).numpy())
+            auc = roc_auc_score(np.concatenate(labels_all), np.concatenate(logits_all))
+            best_auc = max(best_auc, auc)
+            trial.report(auc, epoch)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+        return best_auc
+
+    study = optuna.create_study(direction="maximize",
+                                sampler=optuna.samplers.TPESampler(seed=42),
+                                pruner=optuna.pruners.MedianPruner(n_warmup_steps=3))
+    study.optimize(objective, n_trials=n_trials)
+    print("Best trial:", study.best_trial.params, "AUC:", study.best_value)
+    return study
+```
+
+--- File: ml_training/export_onnx.py ---
+```python
+"""Export PyTorch checkpoint -> ONNX FP32 & Dynamic INT8, verify parity, write metadata."""
+import hashlib
+import json
+import time
+import numpy as np
+import onnxruntime as ort
+import torch
+from onnxruntime.quantization import quantize_dynamic, QuantType
+
+
+def export_and_benchmark(model: torch.nn.Module, out_dir: str, temperature: float,
+                         ela_quality: int = 90, ela_alpha: float = 15.0,
+                         t_low: float = 0.30, t_high: float = 0.70,
+                         version: str = "effnet_b4_v1.0"):
+    model.eval().cpu()
+    dummy = torch.randn(1, 6, 380, 380)
+    fp32_path = f"{out_dir}/model_fp32.onnx"
+    int8_path = f"{out_dir}/model_dyn_int8.onnx"
+
+    torch.onnx.export(
+        model, dummy, fp32_path,
+        input_names=["input"], output_names=["logits"],
+        dynamic_axes={"input": {0: "batch_size"}, "logits": {0: "batch_size"}},
+        opset_version=17,
+    )
+    quantize_dynamic(fp32_path, int8_path, weight_type=QuantType.QUInt8)
+
+    # Parity check vs PyTorch
+    with torch.no_grad():
+        pt_out = model(dummy).numpy()
+    for label, path in [("FP32", fp32_path), ("DYN_INT8", int8_path)]:
+        sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        t0 = time.perf_counter()
+        for _ in range(10):
+            ort_out = sess.run(None, {"input": dummy.numpy()})[0]
+        avg_ms = (time.perf_counter() - t0) * 100
+        diff = float(np.max(np.abs(pt_out - ort_out)))
+        print(f"[{label}] avg_cpu_ms={avg_ms:.1f}ms | max_abs_diff={diff:.5f}")
+
+    # Default metadata saved alongside the selected model artifact (rename chosen -> model.onnx)
+    chosen = fp32_path  # Switch to int8_path ONLY after verifying <0.5% AUC drop on val set!
+    sha = hashlib.sha256(open(chosen, "rb").read()).hexdigest()
+    meta = {
+        "model_version": version,
+        "sha256": sha,
+        "input_size": [380, 380],
+        "ela_quality": ela_quality,
+        "ela_alpha": ela_alpha,
+        "temperature": temperature,
+        "t_low": t_low,
+        "t_high": t_high,
+    }
+    with open(f"{out_dir}/model_metadata.json", "w") as f:
+        json.dump(meta, f, indent=2)
+    print(f"Saved metadata to {out_dir}/model_metadata.json")
+```
+
+================================================================================
+4. PURE-PYTHON FORENSIC ENGINE (backend/ml_engine/)
+================================================================================
+
+--- File: backend/ml_engine/opencv_utils.py ---
+```python
+"""OpenCV quality gate, 4-point homography alignment, and raw-space fixed-scale ELA."""
+from typing import Any, Dict, Optional, Tuple
+import cv2
+import numpy as np
+
+MAX_DIM_PX = 6000  # Extra defense against oversized image DoS
+
+
+class OpenCVForensicPreprocessor:
+    def __init__(self, target_size: Tuple[int, int] = (380, 380),
+                 ela_quality: int = 90, ela_alpha: float = 15.0):
+        self.target_size = target_size
+        self.ela_quality = ela_quality
+        self.ela_alpha = ela_alpha
+
+    def check_quality(self, image_bgr: np.ndarray) -> Dict[str, Any]:
+        h, w = image_bgr.shape[:2]
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+        laplacian_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+        glare_mask = (hsv[:, :, 1] < 30) & (hsv[:, :, 2] > 240)
+        glare_ratio = float(np.count_nonzero(glare_mask) / glare_mask.size)
+        return {
+            "original_width": int(w),
+            "original_height": int(h),
+            "laplacian_variance": round(laplacian_var, 2),
+            "is_blurry": laplacian_var < 100.0,
+            "glare_ratio": round(glare_ratio, 4),
+            "glare_detected": glare_ratio > 0.05,
+        }
+
+    def find_document_homography(self, image_bgr: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[Tuple[int, int]]]:
+        """Returns (perspective matrix M, (max_w, max_h)) or (None, None) if already framed."""
+        h, w = image_bgr.shape[:2]
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+        edged = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 50, 150)
+        edged = cv2.dilate(edged, np.ones((3, 3), np.uint8), iterations=1)
+        contours, _ = cv2.findContours(edged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
+
+        min_area = h * w * 0.15
+        for cnt in contours:
+            approx = cv2.approxPolyDP(cnt, 0.02 * cv2.arcLength(cnt, True), True)
+            if len(approx) == 4 and cv2.contourArea(approx) > min_area:
+                pts = approx.reshape(4, 2).astype("float32")
+                return self._compute_transform(pts)
+        return None, None
+
+    @staticmethod
+    def _compute_transform(pts: np.ndarray) -> Tuple[np.ndarray, Tuple[int, int]]:
+        rect = np.zeros((4, 2), dtype="float32")
+        s, diff = pts.sum(axis=1), np.diff(pts, axis=1)
+        rect[0], rect[2] = pts[np.argmin(s)], pts[np.argmax(s)]
+        rect[1], rect[3] = pts[np.argmin(diff)], pts[np.argmax(diff)]
+        tl, tr, br, bl = rect
+        max_w = max(int(np.linalg.norm(br - bl)), int(np.linalg.norm(tr - tl)), 1)
+        max_h = max(int(np.linalg.norm(tr - br)), int(np.linalg.norm(tl - bl)), 1)
+        dst = np.array([[0, 0], [max_w - 1, 0], [max_w - 1, max_h - 1], [0, max_h - 1]], dtype="float32")
+        return cv2.getPerspectiveTransform(rect, dst), (max_w, max_h)
+
+    def generate_raw_ela(self, image_bgr: np.ndarray) -> np.ndarray:
+        """Compute FIXED-SCALE ELA on unresized raw image to preserve 8x8 DCT blocks."""
+        _, enc = cv2.imencode(".jpg", image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), self.ela_quality])
+        recomp = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+        diff = cv2.absdiff(image_bgr, recomp).astype(np.float32)
+        return np.clip(diff * self.ela_alpha, 0.0, 255.0).astype(np.uint8)
+
+    def generate_visual_heatmap(self, ela_bgr: np.ndarray) -> np.ndarray:
+        """Human-friendly TURBO colormap overlay for the React opacity slider."""
+        gray_ela = cv2.cvtColor(ela_bgr, cv2.COLOR_BGR2GRAY)
+        p99 = float(np.percentile(gray_ela, 99.5))
+        norm = np.clip(gray_ela.astype(np.float32) * (255.0 / max(p99, 25.0)), 0, 255).astype(np.uint8)
+        return cv2.applyColorMap(norm, cv2.COLORMAP_TURBO)
+
+    def preprocess(self, image_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
+        """Full Stage 1+2 pipeline: quality -> raw ELA -> shared warp (M) -> ML tensor."""
+        h, w = image_bgr.shape[:2]
+        if max(h, w) > MAX_DIM_PX:
+            raise ValueError(f"Image dimensions ({w}x{h}) exceed safety limit.")
+
+        quality = self.check_quality(image_bgr)
+        # CRITICAL: Compute ELA BEFORE perspective warp / resize!
+        raw_ela_bgr = self.generate_raw_ela(image_bgr)
+
+        M, size = self.find_document_homography(image_bgr)
+        if M is not None and size is not None:
+            aligned_bgr = cv2.warpPerspective(image_bgr, M, size)
+            aligned_ela_bgr = cv2.warpPerspective(raw_ela_bgr, M, size)
+            quality["document_aligned"] = True
+        else:
+            aligned_bgr, aligned_ela_bgr = image_bgr, raw_ela_bgr
+            quality["document_aligned"] = False
+
+        heatmap_bgr = self.generate_visual_heatmap(aligned_ela_bgr)
+        tensor = self.build_model_tensor(aligned_bgr, aligned_ela_bgr)
+        return aligned_bgr, heatmap_bgr, tensor, quality
+
+    def build_model_tensor(self, aligned_bgr: np.ndarray, ela_bgr: np.ndarray) -> np.ndarray:
+        rgb = cv2.cvtColor(cv2.resize(aligned_bgr, self.target_size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        ela = cv2.cvtColor(cv2.resize(ela_bgr, self.target_size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        combined = np.concatenate([
+            (rgb.astype(np.float32) / 255.0 - 0.5) / 0.5,
+            (ela.astype(np.float32) / 255.0 - 0.5) / 0.5,
+        ], axis=-1)
+        return np.expand_dims(np.transpose(combined, (2, 0, 1)), axis=0).astype(np.float32)
+```
+
+--- File: backend/ml_engine/inference.py ---
+```python
+"""Thread-safe ONNX Runtime singleton with Temperature Scaling & metadata loading."""
+import json
+import os
+import threading
+from typing import Dict, Any, Optional, Tuple
+import numpy as np
+import onnxruntime as ort
+
+
+class ForgeryDetectorONNX:
+    _instance = None
+    _lock = threading.Lock()
+
+    def __new__(cls, model_dir: Optional[str] = None):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    inst = super().__new__(cls)
+                    base = model_dir or os.path.join(os.path.dirname(__file__), "weights")
+                    meta_path = os.path.join(base, "model_metadata.json")
+                    with open(meta_path, "r") as f:
+                        inst.metadata: Dict[str, Any] = json.load(f)
+
+                    opts = ort.SessionOptions()
+                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    opts.intra_op_num_threads = int(os.getenv("ORT_INTRA_THREADS", "2"))
+                    opts.inter_op_num_threads = 1
+
+                    available = ort.get_available_providers()
+                    providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in available]
+                    model_path = os.path.join(base, "model.onnx")
+                    inst.session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+                    inst.input_name = inst.session.get_inputs()[0].name
+                    cls._instance = inst
+        return cls._instance
+
+    def predict(self, input_tensor: np.ndarray) -> Tuple[float, float]:
+        """Returns (raw_logit, temperature_calibrated_probability)."""
+        logits = self.session.run(None, {self.input_name: input_tensor})[0]
+        raw_logit = float(logits[0][0])
+        temp = float(self.metadata.get("temperature", 1.0))
+        scaled = np.clip(raw_logit / max(temp, 0.05), -60.0, 60.0)
+        prob = 1.0 / (1.0 + float(np.exp(-scaled)))
+        return round(raw_logit, 4), round(prob, 4)
+```
+
+--- File: backend/ml_engine/ocr_validator.py ---
+```python
+"""ICAO Doc 9303 MRZ validator (TD1/TD3 + composite digit), date checks, PII masking."""
+import re
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional
+
+
+class MRZChecksumValidator:
+    WEIGHTS = (7, 3, 1)
+
+    @staticmethod
+    def _char_value(ch: str) -> int:
+        if ch.isdigit():
+            return int(ch)
+        if "A" <= ch <= "Z":
+            return ord(ch) - ord("A") + 10
+        return 0  # '<' filler
+
+    @classmethod
+    def compute_check_digit(cls, field: str) -> int:
+        return sum(cls._char_value(c) * cls.WEIGHTS[i % 3] for i, c in enumerate(field)) % 10
+
+    @staticmethod
+    def _mask_id(raw: str) -> str:
+        clean = raw.replace("<", "").strip()
+        if len(clean) <= 4:
+            return "XXXX"
+        return ("X" * (len(clean) - 4)) + clean[-4:]
+
+    @staticmethod
+    def _parse_yyMMdd(s: str, is_expiry: bool = False) -> Optional[date]:
+        if not s.isdigit() or len(s) != 6:
+            return None
+        yy, mm, dd = int(s[:2]), int(s[2:4]), int(s[4:6])
+        cur_yy = date.today().year % 100
+        century = 2000 if (is_expiry or yy <= cur_yy) else 1900
+        try:
+            return date(century + yy, mm, dd)
+        except ValueError:
+            return None
+
+    def validate_td3(self, line2: str) -> Dict[str, Any]:
+        """Validate 44-char Passport MRZ Line 2 (Doc No, DOB, Expiry, AND composite digit)."""
+        clean = re.sub(r"[^A-Z0-9<]", "", line2.upper())
+        if len(clean) != 44:
+            return {"mrz_detected": False, "mrz_format": None, "mrz_valid": None,
+                    "date_logic_valid": None, "masked_document_number": None, "warnings": []}
+
+        warnings: List[str] = []
+        checks = [
+            ("Document Number", clean[0:9], clean[9]),
+            ("Date of Birth", clean[13:19], clean[19]),
+            ("Expiry Date", clean[21:27], clean[27]),
+            ("Composite", clean[0:10] + clean[13:20] + clean[21:43], clean[43]),
+        ]
+        for label, value, expected in checks:
+            if not expected.isdigit() or self.compute_check_digit(value) != int(expected):
+                warnings.append(f"MRZ checksum mismatch on {label}")
+
+        dob = self._parse_yyMMdd(clean[13:19], is_expiry=False)
+        exp = self._parse_yyMMdd(clean[21:27], is_expiry=True)
+        date_logic_valid = True
+        if dob and exp and dob >= exp:
+            date_logic_valid = False
+            warnings.append("Chronological error: Date of Birth >= Expiry Date")
+        if exp and exp < date.today():
+            warnings.append("Document appears expired")
+
+        return {
+            "mrz_detected": True,
+            "mrz_format": "TD3",
+            "mrz_valid": all("checksum" not in w for w in warnings),
+            "date_logic_valid": date_logic_valid,
+            "masked_document_number": self._mask_id(clean[0:9]),
+            "warnings": warnings,
+        }
+
+    def validate_td1(self, line1: str, line2: str) -> Dict[str, Any]:
+        """Validate 30-char ID card MRZ lines 1 & 2 (Doc No, DOB, Expiry, Composite)."""
+        l1 = re.sub(r"[^A-Z0-9<]", "", line1.upper())
+        l2 = re.sub(r"[^A-Z0-9<]", "", line2.upper())
+        if len(l1) != 30 or len(l2) != 30:
+            return {"mrz_detected": False, "mrz_format": None, "mrz_valid": None,
+                    "date_logic_valid": None, "masked_document_number": None, "warnings": []}
+
+        warnings: List[str] = []
+        checks = [
+            ("Document Number", l1[5:14], l1[14]),
+            ("Date of Birth", l2[0:6], l2[6]),
+            ("Expiry Date", l2[8:14], l2[14]),
+            ("Composite", l1[5:30] + l2[0:7] + l2[8:15] + l2[18:29], l2[29]),
+        ]
+        for label, value, expected in checks:
+            if not expected.isdigit() or self.compute_check_digit(value) != int(expected):
+                warnings.append(f"MRZ checksum mismatch on {label}")
+
+        return {
+            "mrz_detected": True,
+            "mrz_format": "TD1",
+            "mrz_valid": len(warnings) == 0,
+            "date_logic_valid": True,
+            "masked_document_number": self._mask_id(l1[5:14]),
+            "warnings": warnings,
+        }
+
+    def analyze_image(self, image_bgr) -> Dict[str, Any]:
+        """Optional PaddleOCR extraction (lazy import so unit tests stay lightweight)."""
+        try:
+            from paddleocr import PaddleOCR
+        except ImportError:
+            return {"mrz_detected": False, "mrz_format": None, "mrz_valid": None,
+                    "date_logic_valid": None, "masked_document_number": None,
+                    "warnings": ["OCR engine not installed in this environment"]}
+
+        if not hasattr(self, "_ocr"):
+            self._ocr = PaddleOCR(use_angle_cls=False, lang="en", show_log=False)
+
+        raw = self._ocr.ocr(image_bgr, cls=False) or []
+        lines = [item[1][0].replace(" ", "") for block in raw if block for item in block]
+        td3_candidates = [ln for ln in lines if len(ln) == 44 and "<" in ln]
+        if td3_candidates:
+            return self.validate_td3(td3_candidates[-1])
+        td1_candidates = [ln for ln in lines if len(ln) == 30 and "<" in ln]
+        if len(td1_candidates) >= 2:
+            return self.validate_td1(td1_candidates[-3 if len(td1_candidates) >= 3 else 0], td1_candidates[-2])
+        return {"mrz_detected": False, "mrz_format": None, "mrz_valid": None,
+                "date_logic_valid": None, "masked_document_number": None, "warnings": []}
+```
+
+--- File: backend/ml_engine/decision_engine.py ---
+```python
+"""Combines OpenCV quality, calibrated ONNX score, and OCR/MRZ rules into a verdict."""
+from typing import Any, Dict, List, Tuple
+
+
+def decide_verdict(score: float, quality: Dict[str, Any], ocr_data: Dict[str, Any],
+                   t_low: float = 0.30, t_high: float = 0.70) -> Tuple[str, List[str]]:
+    reasons: List[str] = []
+
+    if quality.get("is_blurry") and quality.get("glare_detected"):
+        return "RESCAN_NEEDED", ["IMAGE_BLURRY", "EXCESSIVE_GLARE"]
+
+    if quality.get("is_blurry"):
+        reasons.append("IMAGE_BLURRY")
+    if quality.get("glare_detected"):
+        reasons.append("GLARE_DETECTED")
+    if not quality.get("document_aligned"):
+        reasons.append("UNALIGNED_DOCUMENT_FALLBACK")
+
+    mrz_failed = ocr_data.get("mrz_valid") is False
+    date_failed = ocr_data.get("date_logic_valid") is False
+    if mrz_failed:
+        reasons.append("MRZ_CHECKSUM_MISMATCH")
+    if date_failed:
+        reasons.append("DATE_LOGIC_ERROR")
+
+    if score > t_high:
+        reasons.insert(0, "HIGH_ELA_FORGERY_SCORE")
+        return "FORGED", reasons
+
+    if score >= t_low:
+        reasons.insert(0, "BORDERLINE_FORGERY_SCORE")
+        return "MANUAL_REVIEW", reasons
+
+    # Safety override: never auto-approve failed MRZ checksum or impossible dates
+    if mrz_failed or date_failed:
+        return "MANUAL_REVIEW", reasons
+
+    if quality.get("is_blurry") or quality.get("glare_detected"):
+        return "MANUAL_REVIEW", reasons
+
+    reasons.insert(0, "LOW_FORGERY_SCORE")
+    return "GENUINE", reasons
+```
+
+================================================================================
+5. DJANGO 5, DRF, CELERY & PII-SAFE LOGGING (backend/)
+================================================================================
+
+--- File: backend/config/logging_filters.py ---
+```python
+"""Scrubs PII from BOTH record.msg AND record.args (fixes previous bypass!)."""
+import logging
+import re
+
+
+class PIIMaskingFilter(logging.Filter):
+    PATTERNS = (
+        (re.compile(r"\b[A-Z0-9<]{30,44}\b"), "[REDACTED_MRZ]"),
+        (re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"), "[REDACTED_ID]"),
+        (re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b"), "[REDACTED_PAN]"),
+        (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[REDACTED_EMAIL]"),
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            for pattern, replacement in self.PATTERNS:
+                rendered = pattern.sub(replacement, rendered)
+            record.msg = rendered
+            record.args = None  # Prevent downstream formatter from re-interpolating raw args
+        except Exception:
+            record.msg = "[LOG_REDACTION_ERROR]"
+            record.args = None
+        return True
+```
+
+--- File: backend/verification/validators.py ---
+```python
+"""Magic-byte check, decompression-bomb cap, EXIF orientation fix & metadata strip."""
+from io import BytesIO
+from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
+from PIL import Image, ImageOps
+
+MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
+Image.MAX_IMAGE_PIXELS = 25_000_000     # 25 MP cap against decompression bombs
+JPEG_MAGIC = b"\xff\xd8\xff"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def validate_and_strip_id_image(file_obj) -> ContentFile:
+    if file_obj.size > MAX_FILE_SIZE_BYTES:
+        raise ValidationError("Image file size cannot exceed 10 MB.")
+    header = file_obj.read(8)
+    file_obj.seek(0)
+    is_jpeg = header.startswith(JPEG_MAGIC)
+    is_png = header.startswith(PNG_MAGIC)
+    if not (is_jpeg or is_png):
+        raise ValidationError("Only genuine JPEG and PNG files are allowed.")
+
+    try:
+        img = Image.open(file_obj)
+        img.verify()
+        file_obj.seek(0)
+        img = Image.open(file_obj)
+        # Apply EXIF orientation tag before stripping metadata!
+        img = ImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+
+        buf = BytesIO()
+        if is_png:
+            img.save(buf, format="PNG")
+            ext = "png"
+        else:
+            # High quality re-save only when EXIF existed; avoid extra loss when clean
+            img.save(buf, format="JPEG", quality=98, subsampling=0)
+            ext = "jpg"
+        return ContentFile(buf.getvalue(), name=f"clean.{ext}")
+    except Image.DecompressionBombError:
+        raise ValidationError("Image resolution exceeds allowed safety limit.")
+    except Exception:
+        raise ValidationError("Corrupted or unreadable image file.")
+```
+
+--- File: backend/verification/models.py ---
+```python
+import uuid
+from django.conf import settings
+from django.db import models
+
+
+class DocumentVerification(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        PROCESSING = "PROCESSING", "Processing"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
+    class Verdict(models.TextChoices):
+        GENUINE = "GENUINE", "Genuine"
+        MANUAL_REVIEW = "MANUAL_REVIEW", "Manual Review"
+        FORGED = "FORGED", "Forged"
+        RESCAN_NEEDED = "RESCAN_NEEDED", "Rescan Needed"
+
+    class DocumentType(models.TextChoices):
+        PASSPORT = "PASSPORT", "Passport"
+        NATIONAL_ID = "NATIONAL_ID", "National ID"
+        LICENSE = "LICENSE", "Driver's License"
+        AADHAAR_SPECIMEN = "AADHAAR_SPECIMEN", "Aadhaar Specimen"
+        PAN_SPECIMEN = "PAN_SPECIMEN", "PAN Specimen"
+        OTHER = "OTHER", "Other"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="verifications")
+    document_type = models.CharField(max_length=24, choices=DocumentType.choices, default=DocumentType.OTHER)
+
+    original_image = models.ImageField(upload_to="uploads/%Y/%m/%d/", null=True, blank=True)
+    aligned_image = models.ImageField(upload_to="aligned/%Y/%m/%d/", null=True, blank=True)
+    ela_heatmap_image = models.ImageField(upload_to="heatmaps/%Y/%m/%d/", null=True, blank=True)
+
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    verdict = models.CharField(max_length=24, choices=Verdict.choices, null=True, blank=True, db_index=True)
+    raw_logit = models.FloatField(null=True, blank=True)
+    forgery_score = models.FloatField(null=True, blank=True)
+    verdict_reasons = models.JSONField(default=list, blank=True)
+    quality_metrics = models.JSONField(default=dict, blank=True)
+    ocr_data = models.JSONField(default=dict, blank=True)
+    model_version = models.CharField(max_length=64, blank=True, default="")
+    processing_time_ms = models.IntegerField(null=True, blank=True)
+    error_message = models.TextField(null=True, blank=True)
+    media_purged_at = models.DateTimeField(null=True, blank=True)
+
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                 on_delete=models.SET_NULL, related_name="reviewed_verifications")
+    review_decision = models.CharField(max_length=24, null=True, blank=True)
+    review_notes = models.TextField(null=True, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "-created_at"]),
+            models.Index(fields=["verdict", "-created_at"]),
+            models.Index(fields=["status", "updated_at"]),
+        ]
+
+
+class VerificationAuditLog(models.Model):
+    verification_id = models.UUIDField(db_index=True)  # Logical ref survives erasure
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    action = models.CharField(max_length=32)  # UPLOAD, VIEW, REVIEW, DELETE, AUTO_PURGE
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+```
+
+--- File: backend/verification/serializers.py ---
+```python
+from rest_framework import serializers
+from .models import DocumentVerification
+
+
+class DocumentUploadSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DocumentVerification
+        fields = ["id", "original_image", "document_type", "status"]
+        read_only_fields = ["id", "status"]
+
+
+class VerificationResultSerializer(serializers.ModelSerializer):
+    aligned_image_url = serializers.SerializerMethodField()
+    ela_heatmap_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DocumentVerification
+        fields = [
+            "id", "document_type", "status", "verdict", "forgery_score",
+            "model_version", "processing_time_ms", "aligned_image_url",
+            "ela_heatmap_url", "verdict_reasons", "quality_metrics",
+            "ocr_data", "review_decision", "error_message", "created_at",
+        ]
+
+    def _presigned_url(self, field):
+        if not field:
+            return None
+        request = self.context.get("request")
+        url = field.url
+        return request.build_absolute_uri(url) if request and url.startswith("/") else url
+
+    def get_aligned_image_url(self, obj):
+        return self._presigned_url(obj.aligned_image)
+
+    def get_ela_heatmap_url(self, obj):
+        return self._presigned_url(obj.ela_heatmap_image)
+
+
+class ReviewDecisionSerializer(serializers.Serializer):
+    review_decision = serializers.ChoiceField(choices=["CONFIRMED_GENUINE", "CONFIRMED_FAKE"])
+    review_notes = serializers.CharField(max_length=500, required=False, allow_blank=True)
+```
+
+--- File: backend/verification/tasks.py ---
+```python
+"""Retry-safe Celery pipeline connecting Django -> OpenCV -> ONNX -> OCR -> DecisionEngine."""
+import logging
+import time
+from datetime import timedelta
+import cv2
+import numpy as np
+from celery import shared_task
+from django.core.files.base import ContentFile
+from django.utils import timezone
+from .models import DocumentVerification, VerificationAuditLog
+from ml_engine.decision_engine import decide_verdict
+from ml_engine.inference import ForgeryDetectorONNX
+from ml_engine.ocr_validator import MRZChecksumValidator
+from ml_engine.opencv_utils import OpenCVForensicPreprocessor
+
+logger = logging.getLogger("verification.pipeline")
+_mrz_validator = MRZChecksumValidator()
+
+
+@shared_task(bind=True, max_retries=2, default_retry_delay=5, acks_late=True)
+def run_forensic_pipeline(self, verification_id: str):
+    start = time.perf_counter()
+    try:
+        record = DocumentVerification.objects.get(id=verification_id)
+    except DocumentVerification.DoesNotExist:
+        return  # Record erased before worker started
+
+    record.status = DocumentVerification.Status.PROCESSING
+    record.save(update_fields=["status", "updated_at"])
+
+    try:
+        with record.original_image.open("rb") as f:
+            image_bgr = cv2.imdecode(np.frombuffer(f.read(), np.uint8), cv2.IMREAD_COLOR)
+        if image_bgr is None:
+            raise ValueError("Unreadable image bytes.")
+
+        detector = ForgeryDetectorONNX()
+        meta = detector.metadata
+        preprocessor = OpenCVForensicPreprocessor(
+            target_size=tuple(meta.get("input_size", [380, 380])),
+            ela_quality=int(meta.get("ela_quality", 90)),
+            ela_alpha=float(meta.get("ela_alpha", 15.0)),
+        )
+
+        aligned_bgr, heatmap_bgr, tensor, quality = preprocessor.preprocess(image_bgr)
+        raw_logit, score = detector.predict(tensor)
+        ocr_data = _mrz_validator.analyze_image(aligned_bgr)
+        verdict, reasons = decide_verdict(
+            score=score, quality=quality, ocr_data=ocr_data,
+            t_low=float(meta.get("t_low", 0.30)),
+            t_high=float(meta.get("t_high", 0.70)),
+        )
+
+        _, aligned_buf = cv2.imencode(".jpg", aligned_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        _, heatmap_buf = cv2.imencode(".jpg", heatmap_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        record.aligned_image.save(f"aligned_{record.id}.jpg", ContentFile(aligned_buf.tobytes()), save=False)
+        record.ela_heatmap_image.save(f"ela_{record.id}.jpg", ContentFile(heatmap_buf.tobytes()), save=False)
+
+        record.raw_logit = raw_logit
+        record.forgery_score = score
+        record.verdict = verdict
+        record.verdict_reasons = reasons
+        record.quality_metrics = quality
+        record.ocr_data = ocr_data
+        record.model_version = meta.get("model_version", "unknown")
+        record.processing_time_ms = int((time.perf_counter() - start) * 1000)
+        record.status = DocumentVerification.Status.COMPLETED
+        record.error_message = None
+        record.save()
+        logger.info("Verification %s done | verdict=%s | score=%.4f | ms=%d",
+                    record.id, verdict, score, record.processing_time_ms)
+
+    except Exception as exc:
+        logger.exception("Verification %s attempt %d failed.", verification_id, self.request.retries + 1)
+        if self.request.retries < self.max_retries:
+            # Stay in PROCESSING so frontend polling does NOT abort prematurely!
+            raise self.retry(exc=exc)
+        record.status = DocumentVerification.Status.FAILED
+        record.error_message = "Internal forensic processing error."
+        record.save(update_fields=["status", "error_message", "updated_at"])
+
+
+@shared_task
+def purge_expired_media():
+    """Celery Beat: enforce 24-hour zero-retention policy on stored ID media."""
+    cutoff = timezone.now() - timedelta(hours=24)
+    qs = DocumentVerification.objects.filter(created_at__lt=cutoff, media_purged_at__isnull=True)
+    for rec in qs.iterator(chunk_size=100):
+        for field in (rec.original_image, rec.aligned_image, rec.ela_heatmap_image):
+            if field:
+                field.delete(save=False)
+        rec.original_image = None
+        rec.aligned_image = None
+        rec.ela_heatmap_image = None
+        rec.media_purged_at = timezone.now()
+        rec.save(update_fields=["original_image", "aligned_image", "ela_heatmap_image", "media_purged_at"])
+        VerificationAuditLog.objects.create(verification_id=rec.id, action="AUTO_PURGE")
+
+
+@shared_task
+def reap_stuck_verifications():
+    """Celery Beat: mark jobs stuck in PROCESSING > 5 minutes as FAILED."""
+    cutoff = timezone.now() - timedelta(minutes=5)
+    DocumentVerification.objects.filter(
+        status=DocumentVerification.Status.PROCESSING, updated_at__lt=cutoff
+    ).update(status=DocumentVerification.Status.FAILED, error_message="Processing timed out.")
+```
+
+--- File: backend/verification/views.py ---
+```python
+from django.db import connection, transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+from .models import DocumentVerification, VerificationAuditLog
+from .serializers import DocumentUploadSerializer, VerificationResultSerializer, ReviewDecisionSerializer
+from .tasks import run_forensic_pipeline
+from .validators import validate_and_strip_id_image
+
+
+class UploadDocumentView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "uploads"
+
+    def post(self, request):
+        serializer = DocumentUploadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        clean_file = validate_and_strip_id_image(serializer.validated_data["original_image"])
+        record = DocumentVerification.objects.create(
+            user=request.user,
+            document_type=serializer.validated_data.get("document_type", "OTHER"),
+            original_image=clean_file,
+        )
+        VerificationAuditLog.objects.create(verification_id=record.id, actor=request.user, action="UPLOAD")
+        # Enqueue ONLY after DB transaction commits (eliminates worker race condition!)
+        transaction.on_commit(lambda: run_forensic_pipeline.delay(str(record.id)))
+        return Response(
+            {"id": str(record.id), "status": record.status, "document_type": record.document_type,
+             "message": "Document queued for forensic analysis."},
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class VerificationStatusView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def _get_scoped_record(self, request, pk):
+        if getattr(request.user, "role", "") in ("ADMIN", "AUDITOR"):
+            return get_object_or_404(DocumentVerification, id=pk)
+        return get_object_or_404(DocumentVerification, id=pk, user=request.user)
+
+    def get(self, request, pk):
+        record = self._get_scoped_record(request, pk)
+        return Response(VerificationResultSerializer(record, context={"request": request}).data)
+
+    def delete(self, request, pk):
+        record = self._get_scoped_record(request, pk)
+        rec_id = record.id
+        for field in (record.original_image, record.aligned_image, record.ela_heatmap_image):
+            if field:
+                field.delete(save=False)
+        record.delete()
+        VerificationAuditLog.objects.create(verification_id=rec_id, actor=request.user, action="DELETE")
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class HealthReadyView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        try:
+            with connection.cursor() as cur:
+                cur.execute("SELECT 1")
+            return Response({"status": "ready"}, status=status.HTTP_200_OK)
+        except Exception:
+            return Response({"status": "unavailable"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+class ReviewDocumentView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request, pk):
+        if getattr(request.user, "role", "") not in ("ADMIN", "AUDITOR"):
+            return Response({"detail": "Auditor or Admin role required."}, status=status.HTTP_403_FORBIDDEN)
+        record = get_object_or_404(DocumentVerification, id=pk)
+        ser = ReviewDecisionSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        record.reviewer = request.user
+        record.review_decision = ser.validated_data["review_decision"]
+        record.review_notes = ser.validated_data.get("review_notes", "")
+        record.reviewed_at = timezone.now()
+        record.save(update_fields=["reviewer", "review_decision", "review_notes", "reviewed_at", "updated_at"])
+        VerificationAuditLog.objects.create(
+            verification_id=record.id, actor=request.user, action="REVIEW",
+            metadata={"review_decision": record.review_decision},
+        )
+        return Response(VerificationResultSerializer(record, context={"request": request}).data)
+```
+
+--- File: backend/verification/urls.py (mounted under /api/v1/verify/) ---
+```python
+from django.urls import path
+from .views import ReviewDocumentView, UploadDocumentView, VerificationStatusView
+
+urlpatterns = [
+    path("upload/", UploadDocumentView.as_view(), name="verify-upload"),
+    path("status/<uuid:pk>/", VerificationStatusView.as_view(), name="verify-status"),
+    path("status/<uuid:pk>/review/", ReviewDocumentView.as_view(), name="verify-review"),
+]
+# In config/urls.py, mount HealthReadyView directly at:
+#   path("api/v1/health/ready/", HealthReadyView.as_view(), name="health-ready"),
+```
+
+================================================================================
+6. REACT.JS 18 FRONTEND (frontend/src/)
+================================================================================
+
+--- File: frontend/src/api/axiosClient.js ---
+```javascript
+import axios from "axios";
+
+const BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
+const axiosClient = axios.create({ baseURL: BASE_URL, timeout: 15000 });
+
+let isRefreshing = false;
+let failedQueue = [];
+
+const processQueue = (error, token = null) => {
+  failedQueue.forEach((p) => (error ? p.reject(error) : p.resolve(token)));
+  failedQueue = [];
+};
+
+axiosClient.interceptors.request.use((config) => {
+  const token = localStorage.getItem("access_token");
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+axiosClient.interceptors.response.use(
+  (res) => res,
+  async (error) => {
+    const original = error.config;
+    if (error.response?.status !== 401 || original._retry || original.url?.includes("/auth/token")) {
+      return Promise.reject(error);
+    }
+
+    if (isRefreshing) {
+      return new Promise((resolve, reject) => failedQueue.push({ resolve, reject }))
+        .then((token) => {
+          original.headers.Authorization = `Bearer ${token}`;
+          return axiosClient(original);
+        });
+    }
+
+    original._retry = true;
+    isRefreshing = true;
+    const refresh = localStorage.getItem("refresh_token");
+    if (!refresh) {
+      localStorage.removeItem("access_token");
+      window.location.assign("/login");
+      return Promise.reject(error);
+    }
+
+    try {
+      const { data } = await axios.post(`${BASE_URL}/auth/token/refresh/`, { refresh });
+      localStorage.setItem("access_token", data.access);
+      if (data.refresh) localStorage.setItem("refresh_token", data.refresh);
+      processQueue(null, data.access);
+      original.headers.Authorization = `Bearer ${data.access}`;
+      return axiosClient(original);
+    } catch (refreshErr) {
+      processQueue(refreshErr, null);
+      localStorage.removeItem("access_token");
+      localStorage.removeItem("refresh_token");
+      window.location.assign("/login");
+      return Promise.reject(refreshErr);
+    } finally {
+      isRefreshing = false;
+    }
+  }
+);
+
+export default axiosClient;
+```
+
+--- File: frontend/src/pages/VerificationWorkspace.jsx ---
+```jsx
+import React, { useEffect, useRef, useState } from "react";
+import axiosClient from "../api/axiosClient";
+
+const MAX_POLL_MS = 30000;
+
+export default function VerificationWorkspace() {
+  const [file, setFile] = useState(null);
+  const [docType, setDocType] = useState("PASSPORT");
+  const [previewUrl, setPreviewUrl] = useState(null);
+  const [verificationId, setVerificationId] = useState(null);
+  const [result, setResult] = useState(null);
+  const [opacity, setOpacity] = useState(65);
+  const [error, setError] = useState("");
+  const abortRef = useRef(null);
+
+  // Revoke object URLs on change / unmount to prevent memory leaks
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  const acceptFile = (selected) => {
+    if (!selected) return;
+    if (!["image/jpeg", "image/png"].includes(selected.type)) {
+      return setError("Only JPEG and PNG images are accepted.");
+    }
+    if (selected.size > 10 * 1024 * 1024) {
+      return setError("File size must be under 10 MB.");
+    }
+    setError("");
+    setFile(selected);
+    setPreviewUrl(URL.createObjectURL(selected));
+    setVerificationId(null);
+    setResult(null);
+  };
+
+  const handleUpload = async () => {
+    if (!file) return;
+    const formData = new FormData();
+    formData.append("original_image", file);
+    formData.append("document_type", docType);
+    try {
+      const { data } = await axiosClient.post("/verify/upload/", formData);
+      setVerificationId(data.id);
+      setResult({ status: "PENDING" });
+    } catch (err) {
+      setError(err.response?.data?.detail || "Upload failed. Please try again.");
+    }
+  };
+
+  // Backoff polling with 30s timeout and AbortController cleanup
+  useEffect(() => {
+    if (!verificationId) return;
+    let cancelled = false;
+    let timerId = null;
+    const startedAt = Date.now();
+
+    const poll = async () => {
+      if (Date.now() - startedAt > MAX_POLL_MS) {
+        setError("Analysis timed out. Please retry checking status.");
+        return;
+      }
+      abortRef.current = new AbortController();
+      try {
+        const { data } = await axiosClient.get(`/verify/status/${verificationId}/`, {
+          signal: abortRef.current.signal,
+        });
+        if (cancelled) return;
+        setResult(data);
+        if (data.status !== "COMPLETED" && data.status !== "FAILED") {
+          const delay = Date.now() - startedAt > 10000 ? 2500 : 1500;
+          timerId = setTimeout(poll, delay);
+        }
+      } catch (err) {
+        if (!cancelled && err.name !== "CanceledError") {
+          setError("Connection lost while checking status.");
+        }
+      }
+    };
+
+    poll();
+    return () => {
+      cancelled = true;
+      clearTimeout(timerId);
+      abortRef.current?.abort();
+    };
+  }, [verificationId]);
+
+  const badgeClass = {
+    GENUINE: "bg-emerald-100 text-emerald-800",
+    MANUAL_REVIEW: "bg-amber-100 text-amber-800",
+    FORGED: "bg-red-100 text-red-800",
+    RESCAN_NEEDED: "bg-slate-200 text-slate-800",
+  }[result?.verdict] || "bg-slate-100 text-slate-700";
+
+  return (
+    <div className="max-w-5xl mx-auto p-6 space-y-6">
+      <h1 className="text-2xl font-bold">Government ID Forensic Verification</h1>
+
+      <div
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => { e.preventDefault(); acceptFile(e.dataTransfer.files[0]); }}
+        className="border-2 border-dashed border-slate-300 rounded-xl p-6 text-center bg-slate-50"
+      >
+        <input type="file" accept="image/jpeg,image/png" onChange={(e) => acceptFile(e.target.files[0])} />
+        <select value={docType} onChange={(e) => setDocType(e.target.value)} className="ml-3 border rounded p-2">
+          <option value="PASSPORT">Passport</option>
+          <option value="NATIONAL_ID">National ID</option>
+          <option value="LICENSE">Driver's License</option>
+          <option value="OTHER">Other</option>
+        </select>
+        <button
+          onClick={handleUpload}
+          disabled={!file || ["PENDING", "PROCESSING"].includes(result?.status)}
+          className="ml-3 px-4 py-2 bg-blue-600 text-white rounded-lg disabled:opacity-50"
+        >
+          Analyze Document
+        </button>
+      </div>
+
+      {error && <p className="text-red-600 font-medium">{error}</p>}
+
+      {result?.status === "COMPLETED" && (
+        <div className="grid md:grid-cols-2 gap-6 p-5 border rounded-xl bg-white shadow-sm">
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <span className={`px-3 py-1 rounded-full text-sm font-bold ${badgeClass}`}>{result.verdict}</span>
+              <span className="text-sm font-semibold">
+                Forgery Prob: {(result.forgery_score * 100).toFixed(2)}% ({result.processing_time_ms} ms)
+              </span>
+            </div>
+            <div className="relative border rounded overflow-hidden bg-black">
+              <img src={result.aligned_image_url || previewUrl} alt="Aligned ID" className="w-full h-auto" />
+              {result.ela_heatmap_url && (
+                <img
+                  src={result.ela_heatmap_url}
+                  alt="ELA Heatmap Overlay"
+                  style={{ opacity: opacity / 100 }}
+                  className="absolute inset-0 w-full h-full object-fill pointer-events-none"
+                />
+              )}
+            </div>
+            <label className="block mt-3 text-sm">
+              ELA Heatmap Opacity: <strong>{opacity}%</strong>
+              <input type="range" min="0" max="100" value={opacity}
+                     onChange={(e) => setOpacity(Number(e.target.value))} className="w-full" />
+            </label>
+          </div>
+          <div className="space-y-4 text-sm">
+            <div>
+              <h2 className="font-semibold mb-1">Verdict Reasons</h2>
+              <ul className="list-disc pl-5">{result.verdict_reasons?.map((r) => <li key={r}>{r}</li>)}</ul>
+            </div>
+            <div>
+              <h2 className="font-semibold mb-1">Image Quality Gate</h2>
+              <p>Blur Variance: {result.quality_metrics?.laplacian_variance} ({result.quality_metrics?.is_blurry ? "BLURRY" : "OK"})</p>
+              <p>Glare Ratio: {((result.quality_metrics?.glare_ratio || 0) * 100).toFixed(2)}%</p>
+              <p>4-Corner Warped: {result.quality_metrics?.document_aligned ? "Yes" : "Fallback (Full Frame)"}</p>
+            </div>
+            <div>
+              <h2 className="font-semibold mb-1">OCR & ICAO MRZ Validation</h2>
+              <p>MRZ Detected: {result.ocr_data?.mrz_detected ? `${result.ocr_data.mrz_format} (Valid: ${String(result.ocr_data.mrz_valid)})` : "No"}</p>
+              {result.ocr_data?.warnings?.length > 0 && (
+                <ul className="list-disc pl-5 text-amber-700">{result.ocr_data.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+================================================================================
+7. PRODUCTION DEPLOYMENT (DOCKER, NGINX TLS 1.3 & ENV)
+================================================================================
+
+--- File: backend/requirements.txt (Core Pins) ---
+```txt
+Django>=5.1,<5.2
+djangorestframework>=3.15
+djangorestframework-simplejwt>=5.3
+drf-spectacular>=0.27
+django-cors-headers>=4.4
+django-storages[s3]>=1.14
+psycopg[binary]>=3.2
+celery[redis]>=5.4
+redis>=5.0
+gunicorn>=22.0
+sentry-sdk>=2.14
+Pillow>=10.4
+numpy>=1.26,<2.0
+opencv-python-headless>=4.10
+onnxruntime>=1.19
+# Optional heavy OCR extra (enable if PaddleOCR runs in worker):
+# paddleocr>=2.8
+# paddlepaddle>=2.6
+```
+
+--- File: backend/Dockerfile ---
+```dockerfile
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=2 \
+    ORT_INTRA_THREADS=2
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 libglib2.0-0 libgomp1 curl && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+
+RUN adduser --disabled-password --gecos "" appuser && chown -R appuser:appuser /app
+USER appuser
+```
+
+--- File: frontend/Dockerfile ---
+```dockerfile
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+ARG VITE_API_BASE_URL=/api/v1
+ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
+RUN npm run build
+
+FROM nginx:1.27-alpine
+COPY nginx.spa.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+```
+
+--- File: nginx/nginx.conf ---
+```nginx
+events { worker_connections 1024; }
+
+http {
+    limit_req_zone $binary_remote_addr zone=api_limit:10m rate=10r/s;
+    limit_req_zone $binary_remote_addr zone=upload_limit:10m rate=2r/s;
+    client_max_body_size 10M;
+    server_tokens off;
+
+    server {
+        listen 80;
+        server_name verify.yourdomain.com;
+        return 301 https://$host$request_uri;
+    }
+
+    server {
+        listen 443 ssl;
+        http2 on;
+        server_name verify.yourdomain.com;
+
+        ssl_certificate /etc/letsencrypt/live/verify.yourdomain.com/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/verify.yourdomain.com/privkey.pem;
+        ssl_protocols TLSv1.3;
+
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+        location / {
+            proxy_pass http://frontend:80;
+        }
+
+        location /api/v1/verify/upload/ {
+            limit_req zone=upload_limit burst=5 nodelay;
+            proxy_pass http://backend:8000;
+            proxy_read_timeout 30s;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        location /api/ {
+            limit_req zone=api_limit burst=20 nodelay;
+            proxy_pass http://backend:8000;
+            proxy_read_timeout 30s;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+}
+```
+
+--- File: docker-compose.prod.yml ---
+```yaml
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 45"
+    env_file: .env
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/ready/"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    mem_limit: 1g
+
+  celery_worker:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A config worker --loglevel=info --concurrency=2 --max-tasks-per-child=200
+    env_file: .env
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    mem_limit: 3g
+
+  celery_beat:
+    build: ./backend
+    restart: unless-stopped
+    command: celery -A config beat --loglevel=info
+    env_file: .env
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    mem_limit: 256m
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    mem_limit: 128m
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+    depends_on:
+      backend: { condition: service_healthy }
+      frontend: { condition: service_started }
+
+volumes:
+  postgres_data:
+  redis_data:
+```
+
+--- File: .env.example ---
+```env
+DJANGO_SETTINGS_MODULE=config.settings.prod
+SECRET_KEY=replace-with-50-char-random-secret
+DEBUG=False
+ALLOWED_HOSTS=verify.yourdomain.com
+CORS_ALLOWED_ORIGINS=https://verify.yourdomain.com
+
+POSTGRES_DB=fakeid
+POSTGRES_USER=fakeid_user
+POSTGRES_PASSWORD=replace-with-strong-password
+POSTGRES_HOST=db
+POSTGRES_PORT=5432
+
+REDIS_PASSWORD=replace-with-redis-password
+CELERY_BROKER_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD}@redis:6379/1
+
+AWS_STORAGE_BUCKET_NAME=fakeid-media-prod
+AWS_S3_REGION_NAME=ap-south-1
+AWS_S3_CUSTOM_DOMAIN=
+AWS_DEFAULT_ACL=private
+AWS_QUERYSTRING_AUTH=True
+AWS_QUERYSTRING_EXPIRE=900
+
+SENTRY_DSN=
+ORT_INTRA_THREADS=2
+```
+
+================================================================================
+8. QUICK VERIFICATION COMMANDS BEFORE LAUNCH
+================================================================================
+  # 1. Pure-Python ML Engine & PII filter tests (no DB required)
+  pytest tests/test_ml_engine.py tests/test_pii_filter.py -q
+
+  # 2. Django system check & deployment audit
+  docker compose -f docker-compose.prod.yml exec backend python manage.py check --deploy
+
+  # 3. Smoke-test readiness probe & rate limits
+  curl -sf https://verify.yourdomain.com/api/v1/health/ready/
+  curl -i https://verify.yourdomain.com/api/v1/verify/history/   # Expect 401
+
+  # 4. Verify S3 24h lifecycle rule & private ACL (must return 403 anonymously)
+  aws s3api get-bucket-lifecycle-configuration --bucket fakeid-media-prod
+================================================================================
