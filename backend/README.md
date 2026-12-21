@@ -15,6 +15,14 @@ python manage.py migrate
 python manage.py runserver 8000
 ```
 
+### Alternative: Zero-Install FastAPI + SQLite Dev Runner (Used in Offline Sandboxes)
+
+If `pip install` cannot reach PyPI, you can run the exact same `/api/v1/` endpoints and SQLite schema using the included `dev_server.py`:
+
+```bash
+uvicorn dev_server:app --host 0.0.0.0 --port 8000
+```
+
 ## Run Unit Tests (Zero Extra Dependencies Needed)
 
 ```bash
