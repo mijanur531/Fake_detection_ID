@@ -184,6 +184,7 @@ export default function App() {
           {activeTab === "verify" && (
             <VerifyPage
               engineSettings={engineSettings}
+              sessionAccessToken={session?.accessToken || ""}
               onSaveResult={handleSaveResult}
               onOpenEngineSettings={() => setShowEngineModal(true)}
               onNavigate={handleNavigate}

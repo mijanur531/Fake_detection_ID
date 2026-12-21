@@ -40,6 +40,7 @@ const VIEW_MODES = [
 
 export default function VerifyPage({
   engineSettings,
+  sessionAccessToken = "",
   onSaveResult,
   onOpenEngineSettings,
   onNavigate,
@@ -98,7 +99,7 @@ export default function VerifyPage({
           file: uploadFile,
           documentType: type,
           apiBaseUrl: engineSettings.apiBaseUrl,
-          accessToken: engineSettings.accessToken,
+          accessToken: engineSettings.accessToken || sessionAccessToken,
           onStatus: (st) => setStatus(st),
         });
       } else {
