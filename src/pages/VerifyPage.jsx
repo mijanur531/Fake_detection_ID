@@ -38,7 +38,16 @@ const VIEW_MODES = [
   { id: "original", label: "Original" },
 ];
 
-export default function VerifyPage({ engineSettings, onSaveResult, onOpenEngineSettings }) {
+export default function VerifyPage({
+  engineSettings,
+  onSaveResult,
+  onOpenEngineSettings,
+  onNavigate,
+  timeZone,
+  clockLabel,
+  resolvedTheme,
+  themePref,
+}) {
   const [docType, setDocType] = useState("NATIONAL_ID");
   const [elaQuality, setElaQuality] = useState(90);
   const [activeSrc, setActiveSrc] = useState(SPECIMENS[1].src);
@@ -190,8 +199,23 @@ export default function VerifyPage({ engineSettings, onSaveResult, onOpenEngineS
             gates, and 8×8 compression anomaly mapping.{" "}
             {engineSettings.mode === "LOCAL"
               ? "Files stay 100% in your browser."
-              : "Connected to your live Django/DRF API."}
+              : "Connected to your live Django/DRF + SQLite API."}
           </p>
+          <div className="ref-strip no-print">
+            <span className="schedule-banner">
+              {resolvedTheme === "dark" ? "Night Theme" : "Day Theme"} • {timeZone} ({clockLabel}) •{" "}
+              {themePref === "auto" ? "Auto Schedule 06:00–18:00" : `Manual ${themePref}`}
+            </span>
+            <button type="button" className="ref-chip" onClick={() => onNavigate?.("methodology")}>
+              Ref: TPL-PIPE-01/02
+            </button>
+            <button type="button" className="ref-chip" onClick={() => onNavigate?.("mrz")}>
+              Ref: ICAO 9303 MRZ
+            </button>
+            <button type="button" className="ref-chip" onClick={() => onNavigate?.("compliance")}>
+              Ref: India DPDP &amp; BNS Laws
+            </button>
+          </div>
         </div>
         {engineSettings.mode === "LOCAL" && (
           <button type="button" className="btn btn-secondary btn-sm no-print" onClick={onOpenEngineSettings}>

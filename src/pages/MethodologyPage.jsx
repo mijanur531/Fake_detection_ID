@@ -1,126 +1,159 @@
-import { ExternalLink, GitBranch, Globe, Layers } from "lucide-react";
-import { KAGGLE_DATASETS, PIPELINE_STAGES, RAW_DATASETS, TARGET_METRICS } from "../data/datasets";
+import { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  ExternalLink,
+  GitBranch,
+  Layers,
+  Scale,
+} from "lucide-react";
+import { PIPELINE_STAGES, REFERENCE_TEMPLATES, TARGET_METRICS } from "../data/datasets";
 
-export default function MethodologyPage() {
+const FILTERS = ["All", "Kaggle", "Academic", "Commercial-Safe", "Non-Commercial"];
+
+export default function MethodologyPage({ onNavigate }) {
+  const [filter, setFilter] = useState("All");
+  const [copiedId, setCopiedId] = useState(null);
+
+  const visibleTemplates = useMemo(() => {
+    if (filter === "All") return REFERENCE_TEMPLATES;
+    if (filter === "Kaggle") return REFERENCE_TEMPLATES.filter((t) => t.category === "Kaggle");
+    if (filter === "Academic") return REFERENCE_TEMPLATES.filter((t) => t.category === "Academic");
+    if (filter === "Commercial-Safe") return REFERENCE_TEMPLATES.filter((t) => t.commercial);
+    if (filter === "Non-Commercial") return REFERENCE_TEMPLATES.filter((t) => !t.commercial);
+    return REFERENCE_TEMPLATES;
+  }, [filter]);
+
+  const copySnippet = async (tpl) => {
+    try {
+      await navigator.clipboard.writeText(tpl.snippet);
+      setCopiedId(tpl.id);
+      setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      // Clipboard fallback unavailable
+    }
+  };
+
   return (
     <section aria-labelledby="methodology-heading">
       <div className="page-header">
         <div>
-          <h1 id="methodology-heading" className="page-title">Pipeline, Datasets &amp; Deployment</h1>
+          <h1 id="methodology-heading" className="page-title">Reference Templates &amp; Pipeline Blueprint</h1>
           <p className="page-lead">
-            Full reference architecture implementing <code>plan.txt</code>, <code>design.txt</code>, and{" "}
-            <code>imp.txt</code>—combining verified Kaggle training mirrors, academic benchmarks, ONNX tuning targets,
-            and free GitHub + Netlify deployment.
+            Every dataset, benchmark, and stage referenced across the app is cataloged below by{" "}
+            <strong>Template ID</strong> (<code>TPL-01</code>–<code>TPL-14</code>) with license status, commercial
+            safety flags, and copyable CLI commands.
           </p>
         </div>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => onNavigate?.("compliance")}>
+          <Scale size={14} /> View Legal Rules
+        </button>
       </div>
 
       {/* 5-Stage Forensic Pipeline */}
-      <p className="section-label">5-Stage Defense-in-Depth Forensic Pipeline</p>
+      <p className="section-label">5-Stage Forensic Pipeline Templates (TPL-PIPE-01 to 05)</p>
       <div className="pipeline-flow">
         {PIPELINE_STAGES.map((stage) => (
           <div key={stage.step} className="surface stage-card">
-            <span className="stage-step">{stage.step}</span>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+              <span className="stage-step">{stage.step}</span>
+              <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{stage.ref}</span>
+            </div>
             <h2 className="stage-title">{stage.title}</h2>
             <p className="stage-desc">{stage.desc}</p>
           </div>
         ))}
       </div>
 
-      {/* Verified Kaggle Datasets */}
-      <div className="surface" style={{ overflow: "hidden", marginBottom: 24 }}>
-        <div className="filter-bar">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
-            <Layers size={16} color="var(--accent)" />
-            Verified Kaggle Datasets (Direct Notebook Training)
-          </div>
-          <span className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-            T4 ×2 / P100 GPU Ready
-          </span>
+      {/* Filter Bar for Template Cards */}
+      <div className="surface" style={{ padding: "14px 18px", marginBottom: 18, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 14 }}>
+          <Layers size={16} color="var(--accent)" /> Dataset &amp; Benchmark Reference Templates
         </div>
-        <div className="table-wrap">
-          <table className="check-table">
-            <thead>
-              <tr>
-                <th>Dataset</th>
-                <th>Scale / Content</th>
-                <th>Pipeline Role</th>
-                <th>Link</th>
-              </tr>
-            </thead>
-            <tbody>
-              {KAGGLE_DATASETS.map((ds) => (
-                <tr key={ds.url}>
-                  <td style={{ fontWeight: 600 }}>{ds.name}</td>
-                  <td className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{ds.scale}</td>
-                  <td style={{ fontSize: 13 }}>{ds.role}</td>
-                  <td>
-                    <a
-                      href={ds.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 600, fontSize: 13 }}
-                    >
-                      Open <ExternalLink size={13} />
-                    </a>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="segmented" role="tablist" aria-label="Filter reference templates">
+          {FILTERS.map((f) => (
+            <button
+              key={f}
+              type="button"
+              role="tab"
+              aria-selected={filter === f}
+              className={`seg-btn ${filter === f ? "active" : ""}`}
+              onClick={() => setFilter(f)}
+            >
+              {f}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Verified Raw Academic & SOTA Sources */}
-      <div className="surface" style={{ overflow: "hidden", marginBottom: 24 }}>
-        <div className="filter-bar">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
-            <Globe size={16} color="var(--accent)" />
-            Raw Academic &amp; 2025/2026 Benchmark Sources
-          </div>
-          <span className="mono" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-            GitHub • Zenodo • Hugging Face
-          </span>
-        </div>
-        <div className="table-wrap">
-          <table className="check-table">
-            <thead>
-              <tr>
-                <th>Dataset / Repo</th>
-                <th>Source</th>
-                <th>Scale / Content</th>
-                <th>Role</th>
-                <th>Link</th>
-              </tr>
-            </thead>
-            <tbody>
-              {RAW_DATASETS.map((ds) => (
-                <tr key={ds.url}>
-                  <td style={{ fontWeight: 600 }}>{ds.name}</td>
-                  <td style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>{ds.source}</td>
-                  <td className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{ds.scale}</td>
-                  <td style={{ fontSize: 13 }}>{ds.role}</td>
-                  <td>
-                    <a
-                      href={ds.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 600, fontSize: 13 }}
-                    >
-                      Open <ExternalLink size={13} />
-                    </a>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+      {/* Template Card Grid */}
+      <div className="template-grid">
+        {visibleTemplates.map((tpl) => (
+          <article key={tpl.id} className="surface template-card">
+            <div className="template-head">
+              <div>
+                <span className="template-id">
+                  {tpl.id} • {tpl.category} • {tpl.scale}
+                </span>
+                <h3 className="template-title">{tpl.name}</h3>
+              </div>
+              <span className={`pill-mini ${tpl.commercial ? "pill-ok" : "pill-warn"}`}>
+                {tpl.license}
+              </span>
+            </div>
+
+            <p className="stage-desc">{tpl.role}</p>
+
+            {tpl.warning && (
+              <div className="alert alert-error" style={{ margin: 0, padding: "8px 11px", fontSize: 12 }}>
+                <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                <span>{tpl.warning}</span>
+              </div>
+            )}
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: "auto", minWidth: 0 }}>
+              <code
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  padding: "7px 10px",
+                  borderRadius: 6,
+                  background: "var(--bg-subtle)",
+                  fontSize: 11.5,
+                  color: "var(--ink-primary)",
+                  overflowX: "auto",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {tpl.snippet}
+              </code>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                title="Copy template command"
+                aria-label={`Copy command for ${tpl.id}`}
+                onClick={() => copySnippet(tpl)}
+              >
+                {copiedId === tpl.id ? <Check size={14} /> : <Copy size={14} />}
+              </button>
+              <a
+                href={tpl.url}
+                target="_blank"
+                rel="noreferrer"
+                className="btn btn-primary btn-sm"
+                aria-label={`Open ${tpl.name}`}
+              >
+                <ExternalLink size={14} />
+              </a>
+            </div>
+          </article>
+        ))}
       </div>
 
       <div className="two-col-info">
-        {/* Evaluation Targets */}
         <div className="surface surface-pad">
-          <p className="section-label">Production Model Evaluation Targets</p>
+          <p className="section-label">Production Evaluation Targets</p>
           <table className="check-table">
             <thead>
               <tr>
@@ -141,29 +174,22 @@ export default function MethodologyPage() {
           </table>
         </div>
 
-        {/* GitHub + Netlify Deploy Guide */}
         <div className="surface surface-pad" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, fontSize: 16 }}>
-            <GitBranch size={18} /> Deploy Free via GitHub + Netlify
+            <GitBranch size={18} /> Dual-Side Run Guide (Netlify + Django SQLite)
           </div>
-          <p style={{ margin: 0, fontSize: 13.5, color: "var(--ink-secondary)" }}>
-            This repository ships pre-configured with <code>netlify.toml</code>, SPA redirects, security headers, and
-            GitHub Actions CI. Push it to GitHub, then import on Netlify:
-          </p>
-          <pre className="code-block">{`# 1. Push to your GitHub repo
-git init && git add .
-git commit -m "Initial VeriDoc Lab release"
-git remote add origin https://github.com/<you>/veridoc-lab.git
-git push -u origin main
+          <pre className="code-block">{`# 1. Free Frontend (GitHub -> Netlify)
+npm install && npm run build   # netlify.toml -> dist/
 
-# 2. Netlify Auto-Settings (from netlify.toml)
-Build command:     npm run build
-Publish directory: dist
-Node version:      22`}</pre>
+# 2. Free Local Backend (Django 5 + DRF + JWT + SQLite)
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python manage.py migrate
+python manage.py runserver 8000`}</pre>
           <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
-            Optional: Host the Django 5 + Celery + ONNX backend from <code>docs/imp.txt</code> on Render, Railway, or a
-            Docker VPS, then set <code>VITE_API_BASE_URL</code> in Netlify or use the <strong>Engine Settings</strong>{" "}
-            button above.
+            Connect the live backend anytime via the <strong>Local Engine</strong> pill in the top navigation bar.
+            SQLite (<code>db.sqlite3</code>) requires zero paid database hosting.
           </p>
         </div>
       </div>
