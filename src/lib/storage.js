@@ -80,11 +80,18 @@ export async function runRemoteApiVerification({ file, documentType, apiBaseUrl,
   formData.append("document_type", documentType);
 
   onStatus?.("UPLOADING");
-  const uploadRes = await fetch(`${base}/verify/upload/`, {
-    method: "POST",
-    headers,
-    body: formData,
-  });
+  let uploadRes;
+  try {
+    uploadRes = await fetch(`${base}/verify/upload/`, {
+      method: "POST",
+      headers,
+      body: formData,
+    });
+  } catch {
+    throw new Error(
+      `Cannot reach backend at ${base}. In Preview use /api/v1, locally run Django on :8000, or switch to Local Browser Engine.`
+    );
+  }
   if (!uploadRes.ok) {
     const text = await uploadRes.text().catch(() => "");
     throw new Error(`API upload failed (${uploadRes.status}). ${text.slice(0, 140)}`);

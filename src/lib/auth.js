@@ -86,15 +86,22 @@ export async function loginWithEmail({ email, password, name, isRegister, engine
   if (engineSettings.mode === "API" && engineSettings.apiBaseUrl) {
     const base = engineSettings.apiBaseUrl.replace(/\/+$/, "");
     const endpoint = isRegister ? "/auth/register/" : "/auth/login/";
-    const res = await fetch(`${base}${endpoint}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        email: cleanEmail,
-        password,
-        full_name: name || "",
-      }),
-    });
+    let res;
+    try {
+      res = await fetch(`${base}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: cleanEmail,
+          password,
+          full_name: name || "",
+        }),
+      });
+    } catch {
+      throw new Error(
+        `Cannot reach backend at ${base}. In Preview use /api/v1, locally run Django on :8000, or switch to Local Browser Engine.`
+      );
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.detail || data.error || `Authentication failed (${res.status}).`);
@@ -162,11 +169,18 @@ export async function requestIndiaOtp({ mobile, engineSettings }) {
 
   if (engineSettings.mode === "API" && engineSettings.apiBaseUrl) {
     const base = engineSettings.apiBaseUrl.replace(/\/+$/, "");
-    const res = await fetch(`${base}/auth/otp/request/`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mobile: `+91${clean}` }),
-    });
+    let res;
+    try {
+      res = await fetch(`${base}/auth/otp/request/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mobile: `+91${clean}` }),
+      });
+    } catch {
+      throw new Error(
+        `Cannot reach backend at ${base}. In Preview use /api/v1, locally run Django on :8000, or switch to Local Browser Engine.`
+      );
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.detail || `OTP request failed (${res.status}).`);

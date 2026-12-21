@@ -9,11 +9,12 @@ export default function EngineModal({ settings, onSave, onClose }) {
 
   const handleSave = (e) => {
     e.preventDefault();
-    if (mode === "API" && !apiBaseUrl.trim().startsWith("http")) {
-      setError("Enter a valid HTTPS backend URL (e.g., https://api.yourdomain.com/api/v1).");
+    const trimmed = apiBaseUrl.trim();
+    if (mode === "API" && !trimmed.startsWith("http") && !trimmed.startsWith("/")) {
+      setError("Enter a valid backend URL (e.g., /api/v1 or http://127.0.0.1:8000/api/v1).");
       return;
     }
-    onSave({ mode, apiBaseUrl: apiBaseUrl.trim(), accessToken: accessToken.trim() });
+    onSave({ mode, apiBaseUrl: trimmed || "/api/v1", accessToken: accessToken.trim() });
     onClose();
   };
 
@@ -41,7 +42,11 @@ export default function EngineModal({ settings, onSave, onClose }) {
               type="button"
               className={`seg-btn ${mode === "API" ? "active" : ""}`}
               style={{ flex: 1, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}
-              onClick={() => { setMode("API"); setError(""); }}
+              onClick={() => {
+                setMode("API");
+                if (!apiBaseUrl) setApiBaseUrl("/api/v1");
+                setError("");
+              }}
             >
               <Server size={14} /> Django + DRF API
             </button>
@@ -63,8 +68,8 @@ export default function EngineModal({ settings, onSave, onClose }) {
                 <input
                   id="api-base-url"
                   className="input-control mono"
-                  type="url"
-                  placeholder="https://your-django-api.example.com/api/v1"
+                  type="text"
+                  placeholder="/api/v1 or http://127.0.0.1:8000/api/v1"
                   value={apiBaseUrl}
                   onChange={(e) => setApiBaseUrl(e.target.value)}
                 />
