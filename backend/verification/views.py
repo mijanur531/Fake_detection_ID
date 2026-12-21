@@ -9,9 +9,17 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from .forensics import analyze_document_bytes
+from .ml_engine import get_model_status
 from .models import DocumentVerification, VerificationAuditLog
 from .rules_data import COMPLIANCE_RULES_PAYLOAD
 from .serializers import DocumentUploadSerializer, ReviewSerializer, VerificationResultSerializer
+
+
+class ModelInfoView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response(get_model_status())
 
 
 class HealthView(APIView):

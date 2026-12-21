@@ -130,6 +130,14 @@ export async function runRemoteApiVerification({ file, documentType, apiBaseUrl,
           glareDetected: Boolean(data.quality_metrics?.glare_detected),
           documentAligned: Boolean(data.quality_metrics?.document_aligned),
         },
+        forensicStats:
+          data.quality_metrics?.hotspot_ratio != null
+            ? {
+                hotspotRatio: data.quality_metrics.hotspot_ratio,
+                anomalousCells: data.quality_metrics.anomalous_cells ?? 0,
+              }
+            : null,
+        signalContributions: data.quality_metrics?.signal_contributions || null,
         ocrData: data.ocr_data || null,
         createdAt: data.created_at || new Date().toISOString(),
       };
