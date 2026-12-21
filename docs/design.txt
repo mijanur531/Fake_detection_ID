@@ -1,0 +1,315 @@
+================================================================================
+SYSTEM ARCHITECTURE & API DESIGN (Upgraded & Verified Edition - v3.0)
+Frontend: React.js 18 | Backend: Django 5 | API: Django REST Framework (DRF)
+File: design.txt
+================================================================================
+
+1. AUDIT OF PREVIOUS DESIGN & KEY ARCHITECTURAL UPGRADES
+--------------------------------------------------------------------------------
+  + Fixed consistency across URLs, DB fields, and polling states between
+    design.txt and imp.txt (e.g., DELETE `/api/v1/verify/status/<uuid>/`,
+    `model_version`, `verdict_reasons`, `raw_score`, `calibrated_score`).
+  + Added **Auditor Human-in-the-Loop Review Endpoint** (`PATCH .../review/`)
+    so compliance teams can approve/reject `MANUAL_REVIEW` scans and create an
+    immutable audit trail for future model drift monitoring.
+  + Added **Celery Beat** periodic cleanup task to enforce 24-hour DB/media
+    retention and mark stuck tasks (`PROCESSING` > 5 min) as `FAILED`.
+  + Added **Health & Readiness Endpoints** (`/api/v1/health/live/` and
+    `/api/v1/health/ready/`) for Docker, Load Balancer, and Kubernetes probes.
+  + Added **Single-Flight JWT Refresh Queue** design in Axios so parallel 401
+    responses don't race or invalidate rotated refresh tokens.
+  + Added **EXIF Orientation Fix + Metadata Stripping** before forensic storage,
+    plus **decompression-bomb** pixel cap defense.
+  + Added **HttpOnly Cookie vs. localStorage Security Guidance** + strict CSP.
+  + Upgraded Nginx design with `http2 on;`, HTTP->HTTPS 301 redirect, strict
+    `proxy_read_timeout`, and security headers (HSTS, X-Frame-Options, CSP).
+
+2. HIGH-LEVEL SYSTEM ARCHITECTURE
+--------------------------------------------------------------------------------
+[ React.js 18 SPA (Vite + Tailwind CSS + Axios + React Router v6) ]
+         |
+         |  HTTPS (TLS 1.3) | JWT Bearer (or HttpOnly Cookie) | CORS Allowlist
+         v
+[ Nginx Reverse Proxy ]
+  - Port 80 -> 301 HTTPS redirect | Port 443 (`http2 on;`, TLS 1.3)
+  - Rate limit (`10r/s`, burst 20) | `client_max_body_size 10M`
+  - HSTS, X-Content-Type-Options, X-Frame-Options, Referrer-Policy, CSP
+  - Serves built React static bundle & proxies `/api/` to Gunicorn
+         |
+         v
+[ Gunicorn + Django 5 / DRF Application Server ]
+    |                     |                        |
+    | (ORM / Audit Log)   | (Broker / Result)      | (SSE-KMS Media, 24h TTL)
+    v                     v                        v
+[ PostgreSQL 16 ]   [ Redis 7 (Auth+AOF) ]   [ AWS S3 / MinIO ]
+                          |                        ^
+          +---------------+---------------+        | (Presigned GET URLs,
+          |                               |        |  15-min expiration)
+          v                               v        |
+  [ Celery Beat ]                [ Celery ML Worker (concurrency=2) ]
+  - Purge expired >24h           - `max_memory_per_child` / `acks_late=True`
+  - Reap stuck tasks             - Loads ONNX + PaddleOCR singletons per PID
+                                          |
+                   +----------------------+----------------------+
+                   |                      |                      |
+            [ OpenCV Engine ]      [ ONNX Runtime ]      [ PaddleOCR + MRZ ]
+            - EXIF rotate/strip    - 6-ch (RGB+ELA)      - TD1/TD2/TD3 +
+            - Blur & Glare gate    - EfficientNet-B4       composite digit
+            - 4-pt homography      - Temp Scaling (T)    - Date logic checks
+            - Fixed-scale ELA      - Grad-CAM heatmap    - Masked PII output
+              (raw, alpha=15.0)
+
+Why Asynchronous Celery + Redis (and NOT synchronous Django views)?
+  - Preprocessing + ONNX inference + OCR takes ~400ms–1.6s on CPU.
+  - Synchronous inference inside Gunicorn ties up worker processes and triggers
+    504 Gateway Timeouts under modest bursts (e.g., 10 simultaneous uploads).
+  - Returning `202 Accepted` in < 80ms keeps the API responsive while Celery
+    workers apply bounded concurrency and retry transient failures cleanly.
+
+3. FRONTEND DESIGN (REACT.JS 18 + VITE + TAILWIND CSS)
+--------------------------------------------------------------------------------
+Tech Stack:
+  - React 18+ with Vite (fast HMR, tree-shaken production bundle)
+  - Tailwind CSS v3/v4 (responsive, WCAG AA contrast, accessible controls)
+  - Axios (centralized client with single-flight JWT refresh queue)
+  - React Router v6 (role-protected routes: Admin, Auditor, API_Client)
+  - Optional: Lucide React icons, Recharts (dashboard score/verdict charts)
+
+Frontend Folder Layout:
+  frontend/src/
+  ├── api/
+  │   ├── axiosClient.js           # Single-flight JWT refresh & error normalizer
+  │   └── verificationApi.js       # Typed API calls (upload, status, history, review)
+  ├── context/
+  │   └── AuthContext.jsx          # Session state, role checks, logout cleanup
+  ├── hooks/
+  │   └── useVerificationPolling.js# 1.5s polling, 30s timeout, AbortController
+  ├── components/
+  │   ├── Navbar.jsx               # Nav links, role badge, sign-out
+  │   ├── ProtectedRoute.jsx       # Redirects unauthenticated/unauthorized users
+  │   ├── UploadDropzone.jsx       # Drag-drop + click + mobile camera capture
+  │   ├── ProcessingStepper.jsx    # PENDING -> PROCESSING -> COMPLETED / FAILED
+  │   ├── ForensicResultCard.jsx   # Verdict, calibrated score, reasons, timings
+  │   ├── HeatmapBlendViewer.jsx   # Original vs. ELA/Grad-CAM opacity slider
+  │   ├── QualityChecksPanel.jsx   # Blur, Glare, Alignment, Resolution badges
+  │   ├── OCRValidationPanel.jsx   # MRZ checksum status, warnings, masked fields
+  │   └── AuditorReviewModal.jsx   # Override / Confirm verdict + audit note
+  ├── pages/
+  │   ├── LoginPage.jsx
+  │   ├── DashboardPage.jsx        # KPI summary cards + filterable history table
+  │   ├── VerificationWorkspace.jsx# Main upload -> poll -> inspect workflow
+  │   └── DetailedReportPage.jsx   # Compliance view + JSON/printable PDF export
+  └── App.jsx
+
+UX, Polling & Security Flow:
+  1. User drops/selects JPEG or PNG (<= 10 MB) and chooses `document_type`.
+     Client validates MIME type + file size + generates object URL preview
+     (and revokes previous preview URL on change/unmount to prevent leaks!).
+  2. `POST /api/v1/verify/upload/` (`multipart/form-data`) -> `202 Accepted`:
+     `{ "id": "<uuid>", "status": "PENDING", "message": "..." }`.
+  3. `useVerificationPolling` calls `GET /api/v1/verify/status/<uuid>/`:
+     - Interval: 1.5s (with slight backoff to 2.5s after 10s).
+     - Max timeout: 30s -> shows friendly timeout + manual "Retry Check" button.
+     - Cleans up timer and aborts in-flight HTTP request on unmount.
+     - Stops automatically on terminal state (`COMPLETED` or `FAILED`).
+  4. On `COMPLETED`, renders `ForensicResultCard`:
+     - **VerdictBadge**: `GENUINE` (green), `MANUAL_REVIEW` (amber),
+       `FORGED` (red), or `RESCAN_NEEDED` (slate/blue for unusable blur/glare).
+     - **ConfidenceGauge**: Calibrated forgery probability (0–100%) + `model_version`.
+     - **HeatmapBlendViewer**: Interactive range slider (0%–100% opacity) fading
+       the presigned ELA colormap heatmap directly over the **aligned** document
+       image (NOT the unaligned upload preview — prevents misaligned overlays!).
+     - **VerdictReasons**: Clear list of triggered rules (e.g., `"High ELA
+       anomaly"`, `"MRZ composite checksum mismatch"`, `"Glare > 5%"`).
+     - **AuditorReviewPanel** (Auditor/Admin only): Confirm or override verdict.
+
+4. BACKEND DESIGN (DJANGO 5 + MODULAR APPS)
+--------------------------------------------------------------------------------
+Apps & Separation of Concerns:
+  - `accounts`:
+    * Custom `User` model (email login, `role` field: `ADMIN`, `AUDITOR`,
+      `API_CLIENT`), SimpleJWT token issuance/rotation/blacklisting.
+  - `verification`:
+    * `DocumentVerification` model (forensic job state, scores, JSON metrics).
+    * `VerificationAuditLog` model (immutable trail of uploads, views, auditor
+      overrides, and deletions — NO PII stored!).
+    * Magic-byte, pixel-bomb, and EXIF-stripping validators.
+    * DRF Serializers, Role-based Permissions, APIViews, and Celery tasks.
+  - `ml_engine`:
+    * Pure Python package — **zero Django ORM imports** so it can be unit-tested
+      in milliseconds, benchmarked offline, or extracted to a microservice later.
+    * Contains `opencv_utils.py`, `inference.py`, `ocr_validator.py`,
+      `decision_engine.py`, and `weights/` (`model.onnx` + `model_metadata.json`).
+
+Database Schema (PostgreSQL 16):
+
+  Table: `verification_documentverification`
+  +-----------------------+-------------------+-----------------------------------+
+  | Column                | Type              | Description                       |
+  +-----------------------+-------------------+-----------------------------------+
+  | id                    | UUID (PK)         | Public non-guessable record ID    |
+  | user_id               | FK (User, IDX)    | Submitter (Auditor / API Client)  |
+  | document_type         | VARCHAR(24)       | PASSPORT, NATIONAL_ID, LICENSE,   |
+  |                       |                   | AADHAAR_SPECIMEN, PAN_SPECIMEN,   |
+  |                       |                   | OTHER                             |
+  | original_image        | ImageField (Null) | Cleared after 24h TTL / erasure   |
+  | aligned_image         | ImageField (Null) | Warped crop for exact overlay UX  |
+  | ela_heatmap_image     | ImageField (Null) | Colorized ELA forensic heatmap    |
+  | status                | VARCHAR(20, IDX)  | PENDING, PROCESSING, COMPLETED,   |
+  |                       |                   | FAILED                            |
+  | verdict               | VARCHAR(24, IDX)  | GENUINE, MANUAL_REVIEW, FORGED,   |
+  |                       |                   | RESCAN_NEEDED                     |
+  | raw_logit             | FLOAT (Null)      | Pre-calibration ONNX logit        |
+  | forgery_score         | FLOAT (Null)      | Temp-scaled prob [0.0, 1.0]       |
+  | verdict_reasons       | JSONB             | List of safe reason codes/strings |
+  | quality_metrics       | JSONB             | Blur, glare, alignment, dims, etc |
+  | ocr_data              | JSONB             | MRZ checks + masked fields only   |
+  | model_version         | VARCHAR(64)       | e.g. `effnet_b4_v1.0_int8`        |
+  | processing_time_ms    | INTEGER (Null)    | Total worker pipeline latency     |
+  | error_message         | TEXT (Null)       | Safe non-PII user error message   |
+  | media_purged_at       | TIMESTAMP (Null)  | Populated after 24h purge         |
+  | reviewer_id           | FK (User, Null)   | Auditor who reviewed manually     |
+  | review_decision       | VARCHAR(24, Null) | CONFIRMED_GENUINE, CONFIRMED_FAKE |
+  | review_notes          | TEXT (Null)       | PII-free compliance note          |
+  | reviewed_at           | TIMESTAMP (Null)  | Timestamp of human decision       |
+  | created_at            | TIMESTAMP (IDX)   | Indexed for history sorting & TTL |
+  | updated_at            | TIMESTAMP         | Auto-updated                      |
+  +-----------------------+-------------------+-----------------------------------+
+
+  Composite Indexes:
+    - `(user_id, created_at DESC)` — fast paginated user history.
+    - `(verdict, created_at DESC)` — fast auditor review queue.
+    - `(status, updated_at)` — fast Celery Beat reaper for stuck jobs.
+
+  Table: `verification_verificationauditlog`
+  +-----------------------+-------------------+-----------------------------------+
+  | Column                | Type              | Description                       |
+  +-----------------------+-------------------+-----------------------------------+
+  | id                    | BIGSERIAL (PK)    | Monotonic log ID                  |
+  | verification_id       | UUID (IDX)        | Logical ref (survives record del) |
+  | actor_id              | FK (User, Null)   | User performing action            |
+  | action                | VARCHAR(32)       | UPLOAD, VIEW, REVIEW, DELETE,     |
+  |                       |                   | AUTO_PURGE                        |
+  | metadata              | JSONB             | Safe non-PII metadata (old/new)   |
+  | created_at            | TIMESTAMP (IDX)   | Immutable event timestamp         |
+  +-----------------------+-------------------+-----------------------------------+
+
+5. API DESIGN (DJANGO REST FRAMEWORK - `/api/v1/`)
+--------------------------------------------------------------------------------
+Base URL: `/api/v1/`
+OpenAPI Schema: `/api/v1/schema/` (YAML/JSON via `drf-spectacular`)
+Swagger UI: `/api/v1/docs/` (Restricted to DEBUG or Admin in production!)
+Authentication: JWT (`djangorestframework-simplejwt`)
+  - `Authorization: Bearer <access_token>` (15-min access, 7-day rotating refresh)
+  - Recommended hardening: store refresh token in `HttpOnly; Secure; SameSite=Lax`
+    cookie in production to mitigate XSS token theft.
+Throttling (Redis-backed cache):
+  - `AnonRateThrottle`: 10/min (login & health checks exempt for liveness)
+  - `UserRateThrottle`: 60/min
+  - `UploadRateThrottle` (custom scoped): 15/min per user (prevents queue flood)
+
+Endpoint 1: Auth Token Lifecycle
+  - POST `/api/v1/auth/token/` -> `200 OK` `{ "access": "...", "refresh": "...", "user": { "id", "email", "role" } }`
+  - POST `/api/v1/auth/token/refresh/` -> `200 OK` `{ "access": "...", "refresh": "..." }` (rotation enabled)
+  - POST `/api/v1/auth/logout/` -> `204 No Content` (blacklists refresh token)
+
+Endpoint 2: Health & Readiness Probes
+  - GET `/api/v1/health/live/` -> `200 OK` `{ "status": "ok" }` (no auth)
+  - GET `/api/v1/health/ready/` -> `200 OK` / `503` checks DB, Redis, model file presence
+
+Endpoint 3: Upload ID Document for Verification
+  - POST `/api/v1/verify/upload/` (`multipart/form-data`, Auth + `UploadRateThrottle`)
+  - Fields:
+      * `original_image` (File, required, JPEG/PNG magic bytes, <= 10 MB, <= 25 MP)
+      * `document_type` (optional enum, default `"OTHER"`)
+  - Side Effects: Validates bytes -> corrects EXIF orientation -> strips ALL EXIF
+    metadata -> writes clean image to SSE-KMS S3/MinIO -> saves DB record ->
+    enqueues `run_forensic_pipeline.delay(id)` via `transaction.on_commit()`
+    (prevents worker race where Celery queries DB before HTTP txn commits!).
+  - Response (`202 Accepted`):
+    ```json
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "status": "PENDING",
+      "document_type": "PASSPORT",
+      "message": "Document queued for forensic analysis."
+    }
+    ```
+
+Endpoint 4: Poll Status & Retrieve Forensic Results
+  - GET `/api/v1/verify/status/<uuid:id>/`
+  - Permission: Record owner OR `AUDITOR`/`ADMIN`.
+  - Response (`200 OK` - Completed):
+    ```json
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "document_type": "PASSPORT",
+      "status": "COMPLETED",
+      "verdict": "FORGED",
+      "forgery_score": 0.8942,
+      "model_version": "effnet_b4_v1.0_onnx",
+      "processing_time_ms": 684,
+      "aligned_image_url": "https://s3.amazonaws.com/...?X-Amz-Expires=900&...",
+      "ela_heatmap_url": "https://s3.amazonaws.com/...?X-Amz-Expires=900&...",
+      "verdict_reasons": [
+        "HIGH_ELA_FORGERY_SCORE",
+        "MRZ_CHECKSUM_MISMATCH"
+      ],
+      "quality_metrics": {
+        "original_width": 1600,
+        "original_height": 1000,
+        "laplacian_variance": 342.5,
+        "is_blurry": false,
+        "glare_ratio": 0.0124,
+        "glare_detected": false,
+        "document_aligned": true
+      },
+      "ocr_data": {
+        "mrz_detected": true,
+        "mrz_format": "TD3",
+        "mrz_valid": false,
+        "date_logic_valid": true,
+        "masked_document_number": "XXXXX4821",
+        "warnings": [
+          "MRZ checksum mismatch on Document Number",
+          "MRZ composite checksum mismatch"
+        ]
+      },
+      "review_decision": null,
+      "error_message": null,
+      "created_at": "2026-12-21T12:30:00Z"
+    }
+    ```
+  - Error Response Format (Standardized DRF exception handler):
+    `{ "error": { "code": "INVALID_FILE_TYPE", "detail": "...", "request_id": "..." } }`
+
+Endpoint 5: Paginated Verification History & KPI Summary
+  - GET `/api/v1/verify/history/?page=1&page_size=20&verdict=MANUAL_REVIEW&document_type=PASSPORT`
+  - GET `/api/v1/verify/metrics/` -> Aggregated counts & rates (Genuine %,
+    Manual Review %, Forged %, Rescan %, Avg Latency ms) scoped by user/role.
+
+Endpoint 6: Human-in-the-Loop Auditor Decision
+  - PATCH `/api/v1/verify/status/<uuid:id>/review/`
+  - Permission: `AUDITOR` or `ADMIN` only.
+  - Request: `{ "review_decision": "CONFIRMED_FAKE", "review_notes": "Font mismatch on DOB field." }`
+  - Response: `200 OK` with updated review fields + writes `VerificationAuditLog`.
+
+Endpoint 7: Right to Erasure (Delete Record + Media)
+  - DELETE `/api/v1/verify/status/<uuid:id>/`
+  - Action: Deletes `original_image`, `aligned_image`, and `ela_heatmap_image`
+    from S3/local storage, writes `DELETE` audit log (no PII), deletes DB row.
+  - Response: `204 No Content`.
+
+6. STORAGE & PRESIGNED URL CONTRACT
+--------------------------------------------------------------------------------
+  - Production uses `django-storages` with AWS S3 (or self-hosted MinIO):
+    * `AWS_DEFAULT_ACL = "private"` (never public!)
+    * `AWS_QUERYSTRING_AUTH = True`
+    * `AWS_QUERYSTRING_EXPIRE = 900` (15-minute presigned GET URLs)
+    * `AWS_S3_OBJECT_PARAMETERS = {"ServerSideEncryption": "aws:kms"}`
+  - Bucket Lifecycle Rule: expire & delete `uploads/`, `aligned/`, and
+    `heatmaps/` prefixes 1 day after creation (24-hour zero-retention).
+  - Note: For **local dev** (`MEDIA_URL`), Django serves media only when
+    `DEBUG=True`; in prod, never serve sensitive ID media through open Nginx
+    `/media/` directories.
+================================================================================

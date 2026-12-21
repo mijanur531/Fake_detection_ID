@@ -1,0 +1,370 @@
+================================================================================
+FAKE GOVERNMENT ID DETECTION SYSTEM - PRODUCTION PROJECT PLAN & ML LIFECYCLE
+File: plan.txt (Upgraded & Verified Edition - v3.0)
+================================================================================
+
+1. AUDIT OF ATTACHED DRAFT FILES & CRITICAL UPGRADES
+--------------------------------------------------------------------------------
+Both previous draft sets (v1 and v2) were analyzed line-by-line and web-verified.
+The following factual errors, broken URLs, and ML/engineering defects were found
+and corrected in this plan (with corresponding fixes in design.txt and imp.txt):
+
+  [FIXED - Broken/Unverified URLs]
+  1. SIDTD GitHub URL in v1/v2 (`https://github.com/CVC-DAG/SIDTD`) does not
+     resolve. Replaced with the verified official repository:
+     `https://github.com/Oriolrt/SIDTD_Dataset` (Paper: arXiv:2401.01858).
+  2. CoMoFoD Kaggle URL in v2 (`tushar5harma/comofod-small`) could not be
+     verified. Replaced with verified Kaggle mirrors (`tusharchauhan1898/comofod`,
+     `projubhai/comofod-copy-move-forgery-dataset`).
+  3. MIDV-500 & MIDV-2020 were described as having "Kaggle mirrors" without
+     actual Kaggle links. Added verified Kaggle URLs alongside raw official
+     repositories so you can train directly in Kaggle Notebooks (T4 x2 / P100).
+  4. DFDC reference in v2 linked only to the generic `/discussion` page. Added
+     the verified winning solution repository (`selimsef/dfdc_deepfake_challenge`).
+
+  [UPGRADED - 2025/2026 State-of-the-Art Datasets & Benchmarks]
+  5. Added **FantasyID** (IJCB 2025 / DeepID @ ICCV 2025) on Zenodo — physical
+     printed & photographed fantasy ID cards across 13 templates & 10 languages
+     (including Hindi & English!) with modern face swaps (InsightFace, FaceDancer)
+     and diffusion text replacement (DiffSTE, TextDiffuser2).
+  6. Added **Find It Again!** (ICDAR 2023 SROIE Forgery) directly on Kaggle for
+     document text-tampering pre-training/benchmarking.
+  7. Added **TruFor** (CVPR 2023, training code released 2025) as a comparison
+     baseline alongside **DocTamper** (CVPR 2023) and **IDSpace** (2026).
+
+  [FIXED - Critical ML & Forensic Pipeline Bugs]
+  8. Train/Serve Skew & ELA Destruction: v2's `train_kaggle_optuna.py` resized
+     images *before* computing ELA, destroying 8x8 JPEG DCT block boundaries!
+     This edition computes ELA on the original unresized bytes, uses a FIXED
+     amplification factor (`alpha=15.0`) for the ML tensor (instead of per-image
+     `255/max(diff)`, which turns genuine PNG noise into bright "forgeries"),
+     and warps the ELA map using the same homography matrix `M` as the RGB card.
+  9. Quantization Nuance: Added explicit FP32 vs. Dynamic INT8 vs. Static INT8
+     (QDQ calibration) benchmarking before deploying, because dynamic QUInt8 on
+     conv-heavy EfficientNet backbones can sometimes degrade AUC or fail to
+     accelerate CPU inference depending on x86 AVX/VNNI support.
+  10. MIDV-500 MRZ Pitfall: Documented that MIDV-500 specimen MRZ lines contain
+     fictional non-standard check digits — never use MIDV-500 specimens to
+     assert ICAO 9303 checksum pass rates!
+
+2. EXECUTIVE SUMMARY & PROBLEM STATEMENT
+--------------------------------------------------------------------------------
+The Fake Government ID Detection System is a production-grade, full-stack web
+application that screens government-issued identity documents (Passports,
+National IDs, Driver's Licenses, Aadhaar/PAN specimen cards) for tampering and
+logical inconsistency.
+
+Modern ID fraud spans five primary attack vectors:
+  1. Digital Splicing & Copy-Move (Photoshop/GIMP portrait or DOB swaps).
+  2. Generative AI / Inpainting Edits (DiffSTE, TextDiffuser2, Stable Diffusion
+     text replacement, InsightFace / FaceDancer portrait swaps).
+  3. Re-Compression & Post-Processing Evasion (blurring, resizing, noise
+     injection, or re-saving at low JPEG quality to hide splice edges).
+  4. Physical Counterfeits (wrong paper/card texture, missing holograms,
+     mismatched fonts/kerning).
+  5. Presentation / Screen-Replay Attacks (capturing a photo of an ID shown on
+     a laptop/phone display, producing Moire patterns, pixel grids, and glare).
+
+Because no single CNN classifier catches all five vectors reliably, the system
+uses a 5-stage defense-in-depth forensic pipeline:
+  - Stage 1 (OpenCV Preprocessing & Quality Gate): EXIF orientation fix,
+    decompression-bomb guard, Laplacian blur detection, HSV specular glare
+    detection, and 4-point contour/homography document localization & warping.
+  - Stage 2 (Dual-Space Forensic Representation): Fixed-scale Error Level
+    Analysis (ELA) computed on *unresized* raw bytes (preserving 8x8 JPEG DCT
+    traces) + optional SRM high-pass noise residual / JPEG quality metadata.
+  - Stage 3 (Deep Learning Classifier - ONNX Runtime): 6-channel (RGB + ELA)
+    `tf_efficientnet_b4.ns_jft_in1k` (or `convnext_tiny.in12k_ft_in1k` ablation)
+    with Temperature Scaling calibration and Grad-CAM visual localization for
+    human-in-the-loop auditors.
+  - Stage 4 (OCR & Logical Forensics): PaddleOCR text extraction + ICAO Doc
+    9303 MRZ checksum validation (TD1/TD2/TD3 + composite check digit) +
+    chronological date consistency checks (DOB < Issue Date <= Today < Expiry).
+  - Stage 5 (Production Web Application): React.js 18 SPA + Django 5 / DRF API +
+    Celery/Redis async ML workers + PostgreSQL 16 + encrypted S3/MinIO storage
+    (24-hour auto-purge) behind Nginx TLS 1.3.
+
+3. FULL-STACK PROJECT STRUCTURE OVERVIEW
+--------------------------------------------------------------------------------
+  fake-id-detector/
+  ├── ml_training/               # Kaggle Notebooks & GPU training/export code
+  │   ├── notebooks/             # Kaggle T4/P100 training & EDA notebooks
+  │   ├── datasets/              # Manifest builders & leakage-free fold splits
+  │   ├── synthetic_forgery_gen.py # Copy-move, text edit, face swap, Moire sim
+  │   ├── train_kaggle_optuna.py # 6-ch timm + Optuna + Focal + Temp Scaling
+  │   ├── calibrate_and_eval.py  # ROC/PR/EER/ECE plots & threshold selection
+  │   └── export_onnx.py         # FP32 / Dynamic INT8 / Static QDQ benchmark
+  ├── backend/                   # Django 5 + DRF + Celery + ML engine
+  │   ├── config/                # Split settings (base/dev/prod), Celery, PII log filter
+  │   ├── accounts/              # Custom User, JWT auth, RBAC (Admin/Auditor/API)
+  │   ├── verification/          # Models, magic-byte/EXIF validators, DRF API, tasks
+  │   └── ml_engine/             # Pure Python package (zero Django ORM imports)
+  ├── frontend/                  # React.js 18 + Vite + Tailwind CSS + Axios
+  ├── nginx/                     # TLS 1.3 reverse proxy, security headers, rate limit
+  ├── tests/                     # pytest (ml_engine, API, PII) + Vitest (frontend)
+  ├── .github/workflows/         # CI lint, test, security scan, Docker build
+  ├── docker-compose.prod.yml    # Orchestration with healthchecks & Celery Beat
+  └── .env.example               # Secret-free environment variable template
+
+4. VERIFIED DATA SOURCES (KAGGLE & RAW ACADEMIC REPOSITORIES)
+--------------------------------------------------------------------------------
+Legal/Compliance Rule: NEVER scrape or train on real citizen government IDs
+(violates GDPR, CCPA, and India's DPDP Act 2023). Use only public-domain,
+synthetic, or consented academic datasets listed below.
+
+A. Verified Kaggle Datasets (Attach directly in Kaggle Notebooks)
+   1. CASIA 2.0 Image Tampering Detection Dataset (Primary Forensic Pre-training)
+      - Kaggle URL: https://www.kaggle.com/datasets/divg07/casia-20-image-tampering-detection-dataset
+      - Corrected GT Masks Variant (recommended for Grad-CAM / localization eval):
+        https://www.kaggle.com/datasets/sagnikkayalcse52/casia-spicing-detection-localization
+      - Size/Content: ~12,614 images (authentic + splicing & copy-move).
+        Note: `divg07` contains ~17,740 files (~3 GB) including extra folders;
+        verify directory counts and deduplicate exact hashes before splitting.
+      - Role: Stage-A pre-training of the 6-channel (RGB + ELA) backbone to
+        learn universal JPEG compression mismatches and splice boundaries.
+
+   2. CoMoFoD (Copy-Move Forgery Detection Dataset)
+      - Kaggle Mirror 1: https://www.kaggle.com/datasets/tusharchauhan1898/comofod
+      - Kaggle Mirror 2: https://www.kaggle.com/datasets/projubhai/comofod-copy-move-forgery-dataset
+      - Content: Base image sets with copy-move forgeries plus post-processing
+        variants (JPEG compression, noise addition, blurring, brightness/contrast).
+      - Role: Stage-A robustness training so fraudsters cannot evade detection
+        by re-compressing or blurring a forged ID.
+
+   3. MIDV-500 (Kaggle Mirror of 50 ID Document Types)
+      - Kaggle URL: https://www.kaggle.com/datasets/kontheeboonmeeprakob/midv500
+      - Content: 50 document directories (17 ID cards, 14 passports, 13 driving
+        licenses, 6 other IDs) captured as mobile video frames with 4-corner
+        quadrilateral annotations and field OCR labels.
+      - Role: OpenCV 4-point perspective warp testing, genuine baseline IDs,
+        and synthetic forgery seed templates. (NOT for ICAO checksum assertions!)
+
+   4. MIDV-2020 Authentic Documents Subset (Kaggle Mirror)
+      - Kaggle URL: https://www.kaggle.com/datasets/malektirellil2/midv2020-authentic-copy-move-data/data
+      - Role: Clean authentic ID templates & photos usable directly in Kaggle
+        Notebooks without downloading huge FTP archives.
+
+   5. Find It Again! (ICDAR 2023 SROIE Document Forgery Dataset on Kaggle)
+      - Kaggle URL: https://www.kaggle.com/datasets/nikita2998/find-it-again-dataset/data
+      - Content: 988 scanned receipts originating from ICDAR 2019 SROIE; 163
+        contain realistic fraudulent text/entity modifications with ground-truth
+        annotations distinguishing benign annotations from actual forgeries.
+      - Role: Critical for teaching the model to detect subtle **text-only**
+        edits (altered numbers/dates) without flagging normal stamps/marks.
+
+   6. Columbia Image Splicing Dataset (Kaggle Mirror - Cross-Dataset Test Only)
+      - Kaggle URL: https://www.kaggle.com/datasets/shriya0/columbia
+      - Role: Zero-shot cross-domain evaluation of splicing generalization.
+
+   7. Uncontrolled Mobile ID OCR & KYC Supplements (Optional Kaggle Add-ons)
+      - Synthetic Passports (100k+ photos, 100+ countries):
+        https://www.kaggle.com/datasets/unidpro/synthetic-passports-dataset/data
+      - Iranian National ID Card (2,000 real-world mobile captures of synthetic
+        IDs with rotations, glare, occlusion, cluttered backgrounds):
+        https://www.kaggle.com/datasets/kibordevents/iranian-national-id-card-dataset/data
+      - PAN Card Specimen Dataset (India OCR layout testing — verify licensing
+        and redact/avoid any real PII before training):
+        https://www.kaggle.com/datasets/nagendra048/pan-card-dataset
+      - Selfie + Official ID KYC Dataset (only if adding Stage-5 face match):
+        https://www.kaggle.com/datasets/axondata/selfie-and-official-id-photo-dataset-18k-images
+        https://www.kaggle.com/datasets/tapakah68/selfies-id-images-dataset
+
+B. Verified Raw Academic & Official Dataset Sources (Recommended via Colab/Cloud/Local)
+   1. SIDTD (Synthetic Identity Document Tampering Dataset - CVC Barcelona)
+      - Official GitHub: https://github.com/Oriolrt/SIDTD_Dataset
+      - Paper: https://arxiv.org/abs/2401.01858 (CC-BY-SA 2.5)
+      - Content: Extends MIDV-2020 across 10 nationalities with `Crop_and_Replace`
+        and `Inpaint_and_Rewrite` forgeries (templates + video clips).
+      - Role: Primary supervised Genuine vs. Forged ID fine-tuning dataset.
+
+   2. FantasyID (Idiap Research Institute - IJCB 2025 / DeepID @ ICCV 2025)
+      - Zenodo Train/Main: https://zenodo.org/records/17063366
+      - Zenodo Val: https://zenodo.org/records/17063494
+      - Paper & Project: https://arxiv.org/abs/2507.20808 | https://www.idiap.ch/en/paper/fantasyid
+      - Content: 13 fantasy ID templates across 10 languages (including Hindi
+        and English!), physically printed on plastic cards and captured with
+        3 devices. Attacks include InsightFace/FaceDancer face swaps AND
+        DiffSTE/TextDiffuser2 diffusion text replacement! (CC-BY 4.0)
+      - Role: GOLD-STANDARD modern benchmark for generative-AI ID forgery. Note:
+        Baseline papers (TruFor, MMFusion, UniFD, FatFormer) suffered ~50% FNR
+        at 10% FPR on FantasyID test — use it as your hardest OOD test set!
+
+   3. MIDV-500 & MIDV-2020 Official Mirrors
+      - MIDV-500 Official FTP: `ftp://smartengines.com/midv-500/`
+      - MIDV-500 Paper: https://arxiv.org/abs/1807.05786
+      - MIDV-2020 Official Portal: https://data.univ-lr.fr/datasets/697
+        (sFTP mirror: `http://l3i-share.univ-lr.fr/MIDV2020/midv2020.html`,
+        Paper: https://arxiv.org/abs/2107.00396 — 72,409 annotated images)
+      - Note: On Kaggle Notebooks (where outbound FTP can be blocked), prefer
+        the Kaggle mirrors in Section 4.A or download via HTTP/Zenodo.
+
+   4. DocTamper (CVPR 2023 - Large-Scale Document Text Tampering)
+      - Official GitHub: https://github.com/qcf-568/DocTamper
+      - Paper: https://openaccess.thecvf.com/content/CVPR2023/html/Qu_Towards_Robust_Tampered_Text_Detection_in_Document_Image_New_Dataset_CVPR_2023_paper.html
+      - Content: ~170,000 tampered document images with pixel-level masks.
+      - Role: Optional large-scale text-forgery pre-training (if training on a
+        dedicated GPU instance / Colab Pro+ with sufficient disk).
+
+   5. IDSpace (2026 Synthetic Document Benchmark)
+      - Hugging Face: https://huggingface.co/datasets/cactuslab/IDSpace
+      - GitHub: https://github.com/asu-cactus/IDSpace
+      - Content: 359,240 synthetic IDs across 10 European ID types (templated,
+        scanned, mobile) with `Inpaint-and-Rewrite` and `Crop-and-Move` attacks.
+      - Role: Large-scale pre-training / cross-modality generalization testing.
+
+C. Programmatic Synthetic Forgery Pipeline (`ml_training/synthetic_forgery_gen.py`)
+   Generates balanced, realistic attack pairs directly from MIDV templates:
+   - Text Tampering (Inpaint-and-Rewrite): Use JSON field boxes to mask DOB/ID,
+     inpaint with `cv2.inpaint(..., INPAINT_TELEA)`, draw altered text with
+     subtle font/color/kerning mismatches, then save at mixed JPEG Q values.
+   - Copy-Move Field Swap: Clone region from the same or another template card
+     with optional Poisson blending (`cv2.seamlessClone`) and Q-mismatch.
+   - Portrait Swap: Paste synthetic portrait into photo ROI with boundary feathering
+     and compression history mismatch (card Q=95, face Q=72).
+   - Screen-Replay Simulation: Overlay faint sinusoidal Moire interference,
+     RGB subpixel stripe texture, slight perspective tilt, and specular glare.
+   - Genuine Hard Negatives: Apply benign smartphone degradations (JPEG Q=65–95,
+     slight motion blur, shadow gradients, resampling) to GENUINE cards so the
+     model never shortcuts "low quality / compressed == forged"!
+
+5. DATA SPLIT & LEAKAGE-PREVENTION STRATEGY
+--------------------------------------------------------------------------------
+Never use random `train_test_split` on ID datasets! Multiple frames from the
+same video clip or multiple forgeries derived from the same base template cause
+severe data leakage and artificially inflated AUC (0.999 in val, 0.70 in prod).
+
+Required Splitting Rules:
+  1. Primary CV: `StratifiedGroupKFold(n_splits=5)` grouped by `template_or_identity_id`.
+  2. Exact/Near-Duplicate Check: Run perceptual hashing (`imagehash.phash`) to
+     ensure no base image leaks across train/val/test.
+  3. Cross-Attack Holdout: Hold out at least ONE attack generator (e.g.,
+     FantasyID diffusion text edits or screen-replay) strictly for OOD test.
+  4. Cross-Device Holdout: Validate on images captured by a camera device not
+     seen in training (supported directly by FantasyID's 3-device split).
+  5. Hard-Negative Balance: Ensure benign re-compressed genuine images match
+     the JPEG quality distribution of forged images (prevents JPEG-quality shortcut).
+
+6. MODEL ARCHITECTURE, EVALUATION & TUNING PROCESS
+--------------------------------------------------------------------------------
+A. Candidate Architectures (Kaggle-Ready via `timm`)
+   - Primary Production Model: `tf_efficientnet_b4.ns_jft_in1k`
+     (19.3M params, 4.5 GMACs, native 380x380 input, Apache-2.0, verified on HF:
+     https://huggingface.co/timm/tf_efficientnet_b4.ns_jft_in1k)
+     Configured with `in_chans=6` (3 RGB + 3 Fixed-Scale ELA channels), `num_classes=1`.
+   - Fast CPU / Edge Ablation: `convnext_tiny.in12k_ft_in1k` or `tf_efficientnet_b0.ns_jft_in1k`
+   - Research Localization Baseline (offline audit comparison, heavier GPU):
+     TruFor (`https://github.com/grip-unina/TruFor`) — combines RGB + Noiseprint++
+     and outputs manipulation map + reliability map.
+
+B. Evaluation Metrics (Asymmetric Fraud Costs!)
+   Plain accuracy is useless when forged rates are 5-20% or when letting a fake
+   ID pass costs 10x more than sending a genuine ID to manual review. Track:
+   1. **ROC-AUC** (Target: >= 0.95 in-domain, >= 0.85 OOD FantasyID test)
+   2. **PR-AUC** (Target: >= 0.94 in-domain; robust to class imbalance)
+   3. **EER (Equal Error Rate)** where FAR == FRR (Target: <= 4.0% in-domain)
+   4. **APCER @ BPCER=10%** (ISO/IEC 30107-3 PAD metric — matches FantasyID!)
+   5. **F1-Score (Forged class)** (Target: >= 0.92 at chosen threshold)
+   6. **ECE (Expected Calibration Error)** (Target: < 0.05 after Temperature Scaling)
+   7. **Latency & Memory**:
+      - OpenCV + ELA: < 60ms CPU
+      - ONNX Forgery Model: < 350ms CPU (P95) | < 40ms GPU
+      - PaddleOCR + MRZ: < 650ms CPU (run only on readable aligned crop)
+      - End-to-End Pipeline: < 1.1s P50 / < 1.8s P95 CPU
+
+C. Kaggle & Open-Source Model Tuning References
+   1. **PyTorch Image Models (`timm`)**: https://github.com/huggingface/pytorch-image-models
+      - Native `in_chans=6` weight adaptation copies/scales pretrained RGB stem
+        weights so channels 4-6 start well-conditioned instead of random noise.
+   2. **DFDC Winning Solution (Forensic Training Tricks)**:
+      - GitHub: https://github.com/selimsef/dfdc_deepfake_challenge
+      - Adopted patterns:
+        * Forensic-safe augmentations (compression, blur, noise, mild brightness).
+        * Disable Mixup/CutMix on the ELA channels (destroys physical edge traces!).
+        * Differential learning rates (lower LR on backbone, 5x higher on head).
+        * Multi-scale / horizontal-flip TTA (optional for MANUAL_REVIEW band).
+        * EMA (Exponential Moving Average) of weights for stabler validation AUC.
+   3. **Optuna Bayesian HPO**: https://optuna.org/
+      - `TPESampler(seed=42)` + `MedianPruner(n_warmup_steps=3)`.
+   4. **Albumentations (Forensic-Safe Transforms)**: https://albumentations.ai/
+      - IMPORTANT: Apply camera augmentations (`ImageCompression`, `GaussNoise`,
+        `GaussianBlur`, `RandomBrightnessContrast`) BEFORE computing ELA, so
+        the model learns genuine vs. forged compression signatures accurately!
+      - Avoid aggressive elastic/grid distortion that creates fake ELA edges.
+   5. **MLflow / Weights & Biases** (Experiment Tracking):
+      - Log dataset hash, ELA `quality` & `alpha`, fold split ID, Optuna params,
+        temperature `T`, decision thresholds, and ONNX parity max abs diff.
+
+D. Step-by-Step Training & Tuning Curriculum (Kaggle T4 x2 / 30 hrs/week free)
+   - Phase 0 (Data Prep & Manifest): Build `dataset_manifest.csv` with columns
+     `[path, label, source, attack_type, group_id, fold, orig_jpeg_q]`.
+     Verify zero group leakage and check JPEG quality histograms per class.
+   - Phase 1 (Forensic Pre-training - 8 to 10 epochs):
+     Train 6-channel `tf_efficientnet_b4.ns_jft_in1k` on CASIA v2.0 + CoMoFoD +
+     Find It Again! with mixed precision (`torch.amp.autocast('cuda', fp16)`),
+     AdamW, CosineAnnealingLR, and BCEWithLogitsLoss (label smoothing 0.05).
+   - Phase 2 (ID Domain Fine-Tuning - 20 to 25 epochs):
+     Freeze backbone for 2 epochs (head warmup, `lr=1e-3`), then unfreeze all
+     layers with Focal Loss (`gamma=2.0`, `alpha=0.65`) on SIDTD + MIDV-500/2020
+     + synthetic forgery pairs (including hard negatives!).
+   - Phase 3 (Optuna Hyperparameter Search - 20 to 30 trials on 1-2 folds):
+       * `lr`: log-uniform `[1e-5, 3e-4]`
+       * `weight_decay`: log-uniform `[1e-6, 1e-2]`
+       * `dropout`: uniform `[0.2, 0.45]`
+       * `loss_type`: categorical `["focal", "bce_smooth"]`
+       * `focal_gamma`: categorical `[1.5, 2.0, 2.5]`
+       * `ela_quality`: categorical `[85, 90, 95]` (keep `ela_alpha=15.0` fixed)
+       * `backbone`: ablation `["tf_efficientnet_b4.ns_jft_in1k", "convnext_tiny.in12k_ft_in1k"]`
+   - Phase 4 (Probability Calibration & 3-Tier Thresholds):
+     Fit a single scalar Temperature `T` on out-of-fold validation logits by
+     minimizing NLL (`p = sigmoid(logit / T)`). Verify ECE drops < 0.05.
+     Select operational thresholds using validation cost curve (NOT hardcoded 0.50):
+       * `score < T_low` (default `0.30`)            -> `GENUINE` (Auto-Approve)
+       * `T_low <= score <= T_high` (`0.30 - 0.70`)  -> `MANUAL_REVIEW` (Auditor UI)
+       * `score > T_high` (default `0.70`)           -> `FORGED` (Auto-Reject)
+       * Override Rule: If `mrz_valid is False` OR date logic fails, escalate
+         `GENUINE` -> `MANUAL_REVIEW` (never auto-approve failed checksum!).
+       * Override Rule: If `is_blurry` AND `glare_detected`, return `RESCAN_NEEDED`
+         (or `MANUAL_REVIEW` with quality warning) instead of false forgery flag.
+   - Phase 5 (ONNX Export, Parity Check & Quantization Benchmark):
+     Export best model with `opset_version=17` and save `model_metadata.json`
+     containing `{temperature, t_low, t_high, ela_quality, ela_alpha, input_size,
+     mean, std, version, sha256}`. Benchmark FP32 vs Dynamic INT8 vs Static INT8
+     (QDQ calibrated on 200 representative val images) for BOTH latency and AUC drop.
+     Deploy the variant with `< 0.5%` ROC-AUC drop and best P95 CPU latency.
+
+7. SECURITY, PRIVACY, COMPLIANCE & GOVERNANCE
+--------------------------------------------------------------------------------
+  - Regulatory Alignment: GDPR (EU), CCPA (CA), India DPDP Act 2023.
+  - Zero-Retention Storage: S3/MinIO server-side encryption (SSE-KMS) + mandatory
+    24-hour bucket lifecycle purge rule + DB cleanup via Celery Beat.
+  - Right to Erasure: `DELETE /api/v1/verify/status/<uuid>/` physically deletes
+    original, aligned, and heatmap objects from storage before removing the DB row.
+  - Strict Upload Defense: Validate magic bytes (JPEG/PNG), max file size (10 MB),
+    pixel cap (`MAX_IMAGE_PIXELS` against decompression bombs), and strip ALL EXIF
+    metadata after applying orientation correction (removes GPS & device serials).
+  - PII Redaction: Redact raw MRZ lines, names, 12-digit IDs, PAN numbers, and
+    emails in BOTH `record.msg` AND `record.args` in Python logging filters.
+    Store only masked identifiers (e.g., `XXXX-XXXX-1234`) in `ocr_data`.
+  - Model Governance & Drift Monitoring: Track daily score distribution (PSI),
+    `MANUAL_REVIEW` escalation rate, quality-rejection rate, and auditor override
+    rate. Trigger retraining review if manual override rate exceeds 10%.
+
+8. PHASED DELIVERY TIMELINE (8 WEEKS SOLO / 4 WEEKS TEAM)
+--------------------------------------------------------------------------------
+  Week 1: Environment setup, download Kaggle/academic datasets, manifest + hash
+          dedup + StratifiedGroupKFold splits, synthetic forgery script.
+  Week 2: Phase 1 pre-training (CASIA v2.0 + CoMoFoD + Find It Again!) & Phase 2
+          fine-tuning (SIDTD + MIDV + synthetic) on Kaggle T4 x2.
+  Week 3: Optuna tuning, FantasyID OOD evaluation, Temperature Scaling, Grad-CAM
+          sanity checks, ONNX export & quantization benchmark.
+  Week 4: `ml_engine/` pure-Python package + unit tests (OpenCV, ELA, ONNX,
+          PaddleOCR/MRZ TD1/TD2/TD3 + composite check digit).
+  Week 5: Django 5 + DRF + PostgreSQL + SimpleJWT + RBAC + S3 SSE-KMS + Celery
+          pipeline + PII-safe logging + OpenAPI (`drf-spectacular`).
+  Week 6: React.js 18 + Vite + Tailwind + Axios refresh-queue + Drag-and-Drop +
+          interactive ELA/Grad-CAM opacity slider + polling timeout + Dashboard.
+  Week 7: Security hardening (EXIF strip, CSP, rate limiting, Trivy/bandit scans),
+          load testing (Locust), CI/CD workflow.
+  Week 8: Docker Compose production deployment, Nginx TLS 1.3 + HTTP->HTTPS
+          redirect, Prometheus/Sentry alerting, runbook & launch checklist.
+================================================================================

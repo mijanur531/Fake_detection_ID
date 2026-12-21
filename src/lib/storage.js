@@ -1,0 +1,139 @@
+/**
+ * Safe localStorage helpers for audit history metadata & optional API settings.
+ * Privacy rule: raw uploaded ID image data URLs are NOT persisted in localStorage.
+ */
+
+const HISTORY_KEY = "veridoc_audit_history_v1";
+const SETTINGS_KEY = "veridoc_engine_settings_v1";
+
+export function loadHistory() {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHistory(items) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(items.slice(0, 100)));
+  } catch {
+    // Ignore quota errors gracefully
+  }
+}
+
+export function addHistoryRecord(result) {
+  const entry = {
+    id: result.id,
+    documentType: result.documentType,
+    engineMode: result.engineMode,
+    modelVersion: result.modelVersion,
+    verdict: result.verdict,
+    forgeryScore: result.forgeryScore,
+    verdictReasons: result.verdictReasons,
+    processingTimeMs: result.processingTimeMs,
+    qualityMetrics: result.qualityMetrics,
+    forensicStats: result.forensicStats || null,
+    ocrData: result.ocrData || null,
+    reviewDecision: null,
+    reviewNotes: "",
+    createdAt: result.createdAt || new Date().toISOString(),
+  };
+  const next = [entry, ...loadHistory().filter((i) => i.id !== entry.id)];
+  saveHistory(next);
+  return next;
+}
+
+export function loadEngineSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    return raw
+      ? JSON.parse(raw)
+      : {
+          mode: "LOCAL",
+          apiBaseUrl: import.meta.env.VITE_API_BASE_URL || "",
+          accessToken: "",
+        };
+  } catch {
+    return { mode: "LOCAL", apiBaseUrl: "", accessToken: "" };
+  }
+}
+
+export function saveEngineSettings(settings) {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+/**
+ * Upload to live Django 5 / DRF API and poll status with backoff & 30s timeout.
+ */
+export async function runRemoteApiVerification({ file, documentType, apiBaseUrl, accessToken, onStatus }) {
+  const base = apiBaseUrl.replace(/\/+$/, "");
+  const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+
+  const formData = new FormData();
+  formData.append("original_image", file);
+  formData.append("document_type", documentType);
+
+  onStatus?.("UPLOADING");
+  const uploadRes = await fetch(`${base}/verify/upload/`, {
+    method: "POST",
+    headers,
+    body: formData,
+  });
+  if (!uploadRes.ok) {
+    const text = await uploadRes.text().catch(() => "");
+    throw new Error(`API upload failed (${uploadRes.status}). ${text.slice(0, 140)}`);
+  }
+  const { id } = await uploadRes.json();
+  onStatus?.("PENDING");
+
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 30000) {
+    const delay = Date.now() - startedAt > 10000 ? 2500 : 1500;
+    await new Promise((r) => setTimeout(r, delay));
+
+    const statusRes = await fetch(`${base}/verify/status/${id}/`, { headers });
+    if (!statusRes.ok) {
+      throw new Error(`Status check failed (${statusRes.status}).`);
+    }
+    const data = await statusRes.json();
+    onStatus?.(data.status);
+
+    if (data.status === "FAILED") {
+      throw new Error(data.error_message || "Remote pipeline reported failure.");
+    }
+    if (data.status === "COMPLETED") {
+      return {
+        id: data.id,
+        engineMode: "DJANGO_API",
+        modelVersion: data.model_version || "effnet_b4_onnx",
+        documentType: data.document_type || documentType,
+        status: "COMPLETED",
+        verdict: data.verdict,
+        forgeryScore: data.forgery_score,
+        verdictReasons: data.verdict_reasons || [],
+        processingTimeMs: data.processing_time_ms,
+        originalUrl: data.aligned_image_url,
+        heatmapUrl: data.ela_heatmap_url,
+        gridUrl: null,
+        qualityMetrics: {
+          originalWidth: data.quality_metrics?.original_width ?? 0,
+          originalHeight: data.quality_metrics?.original_height ?? 0,
+          laplacianVariance: data.quality_metrics?.laplacian_variance ?? 0,
+          isBlurry: Boolean(data.quality_metrics?.is_blurry),
+          glareRatio: data.quality_metrics?.glare_ratio ?? 0,
+          glareDetected: Boolean(data.quality_metrics?.glare_detected),
+          documentAligned: Boolean(data.quality_metrics?.document_aligned),
+        },
+        ocrData: data.ocr_data || null,
+        createdAt: data.created_at || new Date().toISOString(),
+      };
+    }
+  }
+  throw new Error("Remote verification timed out after 30 seconds.");
+}
