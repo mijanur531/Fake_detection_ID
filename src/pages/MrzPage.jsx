@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, FileCode2, ShieldAlert, ShieldCheck } from "lucide-react";
 import { MRZ_SAMPLES, validateMRZ } from "../lib/mrzValidator";
 
-export default function MrzPage({ initialText = "" }) {
+export default function MrzPage({ initialText = "", onNavigate }) {
   const [mrzInput, setMrzInput] = useState(initialText || MRZ_SAMPLES[0].text);
 
   const result = useMemo(() => validateMRZ(mrzInput), [mrzInput]);
@@ -16,6 +16,14 @@ export default function MrzPage({ initialText = "" }) {
             Verify check digits on Passport (TD3, 2×44) and ID Card (TD1, 3×30) Machine Readable Zones using standard
             7-3-1 modular weights, composite verification, and chronological date checks.
           </p>
+          <div className="ref-strip">
+            <button type="button" className="ref-chip" onClick={() => onNavigate?.("methodology")}>
+              Ref: TPL-PIPE-04 (MIDV Note)
+            </button>
+            <button type="button" className="ref-chip" onClick={() => onNavigate?.("compliance", "foreign")}>
+              Ref: Foreign &amp; ICAO Rules
+            </button>
+          </div>
         </div>
       </div>
 
