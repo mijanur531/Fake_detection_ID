@@ -553,7 +553,23 @@ export default function VerifyPage({
             </div>
 
             <div>
-              <p className="section-label">Triggered Signals</p>
+              <p className="section-label">Model Engine &amp; Triggered Signals</p>
+              <div className="metric-item" style={{ marginBottom: 10 }}>
+                <div className="metric-key">Active Inference Model</div>
+                <div className="metric-val mono" style={{ fontSize: 12.5 }}>
+                  {result.modelVersion}
+                </div>
+              </div>
+              {result.signalContributions && (
+                <div className="metrics-grid" style={{ marginBottom: 10 }}>
+                  {Object.entries(result.signalContributions).map(([key, val]) => (
+                    <div key={key} className="metric-item">
+                      <div className="metric-key">{key.replace(/_/g, " ")}</div>
+                      <div className="metric-val mono">{(val * 100).toFixed(1)}%</div>
+                    </div>
+                  ))}
+                </div>
+              )}
               <ul className="reason-list">
                 {result.verdictReasons.map((code) => (
                   <li key={code} className="reason-item">

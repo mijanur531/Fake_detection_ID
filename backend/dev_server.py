@@ -253,6 +253,13 @@ def compliance_rules():
     return COMPLIANCE_RULES_PAYLOAD
 
 
+@app.get("/api/v1/verify/model-info/")
+def model_info():
+    from verification.ml_engine import get_model_status
+
+    return get_model_status()
+
+
 @app.post("/api/v1/auth/register/", status_code=201)
 def register(body: RegisterBody):
     email = body.email.strip().lower()

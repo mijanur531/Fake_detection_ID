@@ -106,11 +106,15 @@ def analyze_document_bytes(raw_bytes: bytes, ela_quality: int = 90, ela_alpha: f
 
     # 5. Render Turbo Heatmap (99.5th percentile normalized for human review)
     hist = gray_ela.histogram()
+    rank95 = int(w * h * 0.95)
     rank = int(w * h * 0.995)
     acc = 0
+    p95 = 0
     p99 = 25
     for val, count in enumerate(hist):
         acc += count
+        if p95 == 0 and acc >= rank95:
+            p95 = val
         if acc >= rank:
             p99 = max(25, val)
             break
@@ -122,14 +126,22 @@ def analyze_document_bytes(raw_bytes: bytes, ela_quality: int = 90, ela_alpha: f
     heat_buf = BytesIO()
     heat_img.save(heat_buf, format="JPEG", quality=88)
 
-    # 6. Score & Verdict Decision
+    # 6. Score & Verdict Decision via pluggable ML + Forensic Ensemble Engine
+    from .ml_engine import predict_forgery_probability
+
     aspect = orig_w / max(1, orig_h)
     aspect_ok = 1.25 <= aspect <= 1.95
-    hotspot_comp = min(1.0, max(0.0, (hotspot_ratio - 1.75) / 2.2)) * 0.56
-    spread_comp = min(1.0, max(0.0, (block_spread - 0.6) / 1.5)) * 0.22
-    cell_comp = min(1.0, anomalous_cells / 6.0) * 0.14
-    qual_pen = (0.06 if glare_detected else 0.0) + (0.04 if is_blurry else 0.0)
-    score = round(max(0.02, min(0.98, hotspot_comp + spread_comp + cell_comp + qual_pen)), 4)
+    score, model_version, signals = predict_forgery_probability(
+        work,
+        {
+            "hotspot_ratio": hotspot_ratio,
+            "block_spread": block_spread,
+            "anomalous_cells": float(anomalous_cells),
+            "glare_detected": 1.0 if glare_detected else 0.0,
+            "is_blurry": 1.0 if is_blurry else 0.0,
+            "p95_ela": float(p95),
+        },
+    )
 
     reasons: List[str] = []
     if is_blurry and glare_detected:
@@ -163,7 +175,7 @@ def analyze_document_bytes(raw_bytes: bytes, ela_quality: int = 90, ela_alpha: f
         "verdict": verdict,
         "forgery_score": score,
         "verdict_reasons": reasons,
-        "model_version": f"sqlite_pillow_ela_q{ela_quality}",
+        "model_version": model_version,
         "processing_time_ms": int((time.perf_counter() - start) * 1000),
         "quality_metrics": {
             "original_width": orig_w,
@@ -175,6 +187,7 @@ def analyze_document_bytes(raw_bytes: bytes, ela_quality: int = 90, ela_alpha: f
             "document_aligned": aspect_ok,
             "hotspot_ratio": round(hotspot_ratio, 2),
             "anomalous_cells": anomalous_cells,
+            "signal_contributions": signals,
         },
         "ocr_data": {
             "mrz_detected": False,
